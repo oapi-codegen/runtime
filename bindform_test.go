@@ -68,6 +68,88 @@ func TestBindURLForm(t *testing.T) {
 	}
 }
 
+func TestBindFormEncodedArrays(t *testing.T) {
+	type body struct {
+		Topics []string `form:"topics" json:"renamedTopics"`
+		Counts *[]int   `json:"counts,omitempty"`
+	}
+	explode, delimited := true, false
+	tests := []struct {
+		name     string
+		encoding RequestBodyEncoding
+		topics   []string
+	}{
+		{"form defaults to exploded", RequestBodyEncoding{Style: "form"}, []string{"a+b", "7% off"}},
+		{"explode alone implies form", RequestBodyEncoding{Explode: &explode}, []string{"a,b", "c d"}},
+		{"form delimiter", RequestBodyEncoding{Style: "form", Explode: &delimited}, []string{"a b", "c"}},
+		{"space delimiter", RequestBodyEncoding{Style: "spaceDelimited"}, []string{"a+b", "c"}},
+		{"pipe delimiter", RequestBodyEncoding{Style: "pipeDelimited"}, []string{"a,b", "c"}},
+		{"pipe exploded", RequestBodyEncoding{Style: "pipeDelimited", Explode: &explode}, []string{"a|b", "c"}},
+		{"deepObject", RequestBodyEncoding{Style: "deepObject"}, []string{"a+b", "c"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			want := body{Topics: tt.topics, Counts: &[]int{3, 0, -8}}
+			encodings := map[string]RequestBodyEncoding{"topics": tt.encoding, "counts": tt.encoding}
+			values, err := MarshalForm(want, encodings)
+			require.NoError(t, err)
+			parsed, err := url.ParseQuery(values.Encode())
+			require.NoError(t, err)
+
+			var got body
+			require.NoError(t, BindForm(&got, parsed, nil, encodings))
+			assert.Equal(t, want, got)
+		})
+	}
+
+	t.Run("indexed keys from existing clients", func(t *testing.T) {
+		want := body{Topics: []string{"news", "sports"}, Counts: &[]int{1, 2}}
+		legacy, err := MarshalForm(want, nil)
+		require.NoError(t, err)
+		encodings := map[string]RequestBodyEncoding{
+			"topics": {Style: "form", Explode: &delimited},
+			"counts": {Style: "pipeDelimited"},
+		}
+		var got body
+		require.NoError(t, BindForm(&got, legacy, nil, encodings))
+		assert.Equal(t, want, got)
+	})
+}
+
+func TestBindFormJSONEncodingTargetsField(t *testing.T) {
+	type filter struct {
+		Label string `json:"label"`
+		Age   int    `json:"age"`
+	}
+	type body struct {
+		Filter *filter `form:"search" json:"filter"`
+		Label  string  `json:"label"`
+	}
+	want := body{Filter: &filter{Label: "a+b", Age: 3}, Label: "body + 7%"}
+	encodings := map[string]RequestBodyEncoding{
+		"search": {ContentType: "application/json; charset=utf-8"},
+		"label":  {Style: "form"},
+	}
+	values, err := MarshalForm(want, encodings)
+	require.NoError(t, err)
+	parsed, err := url.ParseQuery(values.Encode())
+	require.NoError(t, err)
+	var got body
+	require.NoError(t, BindForm(&got, parsed, nil, encodings))
+	assert.Equal(t, want, got)
+}
+
+func TestBindFormEncodingKeepsScalarTextDecoding(t *testing.T) {
+	type body struct {
+		Date types.Date `json:"date"`
+	}
+	required := true
+	encodings := map[string]RequestBodyEncoding{"date": {Required: &required}}
+	var got body
+	require.NoError(t, BindForm(&got, url.Values{"date": {"2026-12-02"}}, nil, encodings))
+	assert.Equal(t, types.Date{Time: time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)}, got.Date)
+}
+
 // TestBindURLFormNullable reproduces oapi-codegen/runtime#129: BindForm fails on
 // a nullable.Nullable[T] field because Nullable's underlying type is map[bool]T
 // and neither bindFormImpl nor BindStringToObjectWithOptions handles maps.
