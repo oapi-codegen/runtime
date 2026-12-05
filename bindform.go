@@ -83,7 +83,7 @@ func bindEncodedFormField(field reflect.Value, form url.Values, files map[string
 		return fmt.Errorf("parameter '%s' is empty, can't bind its value", name)
 	}
 	// Older clients use indexed and bracketed keys even for a property with an encoding.
-	if len(values) == 0 || (enc.ContentType == "" && enc.Style == "deepObject") {
+	if len(values) == 0 {
 		_, err := bindFormImpl(field, form, files, name)
 		return err
 	}
@@ -98,19 +98,38 @@ func bindEncodedFormField(field reflect.Value, form url.Values, files map[string
 	if enc.Style != "" || enc.Explode != nil {
 		style, explode = formStyleAndExplode(enc)
 	}
-	fieldType := field.Type()
-	for fieldType.Kind() == reflect.Pointer {
-		fieldType = fieldType.Elem()
+
+	// What a property is decides how its value is read. An array or an object
+	// has a serialization for each style, and anything else is a single value
+	// whatever the style. An optional pointer or a nullable wrapper around the
+	// property doesn't change which of those it is.
+	valueType, nullable := field.Type(), false
+	for {
+		switch {
+		case valueType.Kind() == reflect.Pointer:
+			valueType = valueType.Elem()
+			continue
+		case valueType.Kind() == reflect.Map && valueType.Key().Kind() == reflect.Bool:
+			valueType, nullable = valueType.Elem(), true
+			continue
+		}
+		break
 	}
+	// A type which parses itself from text is a single value, whatever it is
+	// made of.
+	isText := reflect.PointerTo(valueType).Implements(reflect.TypeFor[encoding.TextUnmarshaler]())
+	isArray := valueType.Kind() == reflect.Slice && !isText
+	isObject := (valueType.Kind() == reflect.Struct || valueType.Kind() == reflect.Map) && !isText
+
 	separator := formStyleSeparator(style)
-	plainSlice := fieldType.Kind() == reflect.Slice && !reflect.PointerTo(fieldType).Implements(reflect.TypeFor[encoding.TextUnmarshaler]())
-	if style == "" && plainSlice {
-		// An entry which sets neither style nor explode leaves the default in
-		// place, as it does in MarshalForm.
+	switch {
+	case style == "deepObject" && (isArray || isObject), style == "" && isArray:
+		// deepObject is the bracketed default, and an entry which sets
+		// neither style nor explode leaves the default in place, as each
+		// does in MarshalForm.
 		_, err := bindFormImpl(field, form, files, name)
 		return err
-	}
-	if separator != "" && plainSlice {
+	case separator != "" && isArray:
 		if !explode {
 			// A delimited array is a single value. A client which repeats the
 			// key anyway is still read in full, as it is without an encoding,
@@ -125,6 +144,10 @@ func bindEncodedFormField(field reflect.Value, form url.Values, files map[string
 		}
 		_, err := bindFormImpl(field, url.Values{name: values}, nil, name)
 		return err
+	case nullable && !isArray && !isObject:
+		// BindStringToObject reads the value and wraps it. The styled binder
+		// below would take the wrapper, which is a map, for an object.
+		return BindStringToObject(values[0], field.Addr().Interface())
 	}
 
 	return BindStyledParameterWithOptions(style, name, values[0], field.Addr().Interface(), BindStyledParameterOptions{

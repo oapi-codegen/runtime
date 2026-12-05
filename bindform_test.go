@@ -69,23 +69,21 @@ func TestBindURLForm(t *testing.T) {
 	}
 }
 
-// TestBindFormEncodedArrays is the bind half of oapi-codegen issue #2676 for
-// arrays: under every encoding an array property can declare (the rows), every
-// way a client may write the array (the columns) binds to the same value.
-func TestBindFormEncodedArrays(t *testing.T) {
-	// Topics is named by its form tag, which is also the key of its encoding.
-	type body struct {
-		Topics []string `form:"topics" json:"renamedTopics"`
-		Counts *[]int   `json:"counts,omitempty"`
-	}
+// formEncodingRow is an encoding which a property of a form body can declare.
+type formEncodingRow struct {
+	name     string
+	encoding RequestBodyEncoding
+	// delimiter separates the elements of an array which the encoding
+	// writes as a single value, and is empty for one which it does not.
+	delimiter string
+}
+
+// formEncodingRows is every one of them: each style with explode unset, on
+// and off, the entry which sets neither, and a JSON content type. They are the
+// rows of the bind half of oapi-codegen issue #2676, in the tests below.
+func formEncodingRows() []formEncodingRow {
 	yes, no := true, false
-	rows := []struct {
-		name     string
-		encoding RequestBodyEncoding
-		// delimiter separates the elements of an array which the encoding
-		// writes as a single value, and is empty for one which it does not.
-		delimiter string
-	}{
+	return []formEncodingRow{
 		{name: "no style", encoding: RequestBodyEncoding{}},
 		{name: "form", encoding: RequestBodyEncoding{Style: "form"}},
 		{name: "form/explode", encoding: RequestBodyEncoding{Style: "form", Explode: &yes}},
@@ -102,30 +100,53 @@ func TestBindFormEncodedArrays(t *testing.T) {
 		{name: "deepObject/explode", encoding: RequestBodyEncoding{Style: "deepObject", Explode: &yes}},
 		{name: "json", encoding: RequestBodyEncoding{ContentType: "application/json"}},
 	}
+}
+
+// TestBindFormEncodedArrays: under every encoding an array property can
+// declare (the rows), every way a client may write the array (the columns)
+// binds to the same value, whether the property is required, optional or
+// nullable.
+func TestBindFormEncodedArrays(t *testing.T) {
+	// Topics is named by its form tag, which is also the key of its encoding.
+	// Tags is the same array behind a nullable wrapper.
+	type body struct {
+		Topics []string                    `form:"topics" json:"renamedTopics"`
+		Counts *[]int                      `json:"counts,omitempty"`
+		Tags   nullable.Nullable[[]string] `json:"tags,omitempty"`
+	}
 
 	// The elements hold characters which form encoding escapes, and none
 	// which a style delimits by.
-	want := body{Topics: []string{"a+b", "7%off", "x&y=z"}, Counts: &[]int{3, 0, -8}}
+	sent := body{Topics: []string{"a+b", "7%off", "x&y=z"}, Counts: &[]int{3, 0, -8}}
 	counts := []string{"3", "0", "-8"}
+	want := sent
+	want.Tags = nullable.NewNullableWithValue(sent.Topics)
 
 	// MarshalForm's default, which is also what clients generated before
 	// encodings were honored send for every property.
-	indexed, err := MarshalForm(want, nil)
+	indexed, err := MarshalForm(sent, nil)
 	require.NoError(t, err)
 
 	// bind reads a body from values which have been over the wire.
+	// MarshalForm can't write a nullable property yet (runtime issue #202),
+	// so tags arrives as a copy of whatever was written for topics.
 	bind := func(t *testing.T, values url.Values, encodings map[string]RequestBodyEncoding) (body, error) {
 		t.Helper()
 		parsed, err := url.ParseQuery(values.Encode())
 		require.NoError(t, err)
+		for key, value := range parsed {
+			if suffix, ok := strings.CutPrefix(key, "topics"); ok {
+				parsed["tags"+suffix] = value
+			}
+		}
 		var got body
 		return got, BindForm(&got, parsed, nil, encodings)
 	}
 
-	for _, row := range rows {
-		encodings := map[string]RequestBodyEncoding{"topics": row.encoding, "counts": row.encoding}
+	for _, row := range formEncodingRows() {
+		encodings := map[string]RequestBodyEncoding{"topics": row.encoding, "counts": row.encoding, "tags": row.encoding}
 		t.Run(row.name, func(t *testing.T) {
-			declared, err := MarshalForm(want, encodings)
+			declared, err := MarshalForm(sent, encodings)
 			require.NoError(t, err)
 
 			columns := []struct {
@@ -134,7 +155,7 @@ func TestBindFormEncodedArrays(t *testing.T) {
 			}{
 				{"as declared", declared},
 				{"indexed keys", indexed},
-				{"bracketed keys", url.Values{"topics[]": want.Topics, "counts[]": counts}},
+				{"bracketed keys", url.Values{"topics[]": sent.Topics, "counts[]": counts}},
 			}
 			if row.encoding.ContentType == "" {
 				// A JSON value can't be spread over several keys. Every other
@@ -143,7 +164,7 @@ func TestBindFormEncodedArrays(t *testing.T) {
 				columns = append(columns, struct {
 					name   string
 					values url.Values
-				}{"repeated keys", url.Values{"topics": want.Topics, "counts": counts}})
+				}{"repeated keys", url.Values{"topics": sent.Topics, "counts": counts}})
 			}
 			for _, column := range columns {
 				t.Run(column.name, func(t *testing.T) {
@@ -157,17 +178,18 @@ func TestBindFormEncodedArrays(t *testing.T) {
 			// element: values arrive decoded, so the element is split. Every
 			// other serialization keeps its elements whole.
 			t.Run("delimiters inside elements", func(t *testing.T) {
-				sent := body{Topics: []string{"a,b", "c d", "e|f"}}
-				values, err := MarshalForm(sent, encodings)
+				elements := []string{"a,b", "c d", "e|f"}
+				values, err := MarshalForm(body{Topics: elements}, encodings)
 				require.NoError(t, err)
 				got, err := bind(t, values, encodings)
 				require.NoError(t, err)
 
-				expected := sent.Topics
+				expected := elements
 				if row.delimiter != "" {
-					expected = strings.Split(strings.Join(sent.Topics, row.delimiter), row.delimiter)
+					expected = strings.Split(strings.Join(elements, row.delimiter), row.delimiter)
 				}
 				assert.Equal(t, expected, got.Topics)
+				assert.Equal(t, nullable.NewNullableWithValue(expected), got.Tags)
 			})
 
 			// An empty array is written as an empty value when it is
@@ -182,7 +204,66 @@ func TestBindFormEncodedArrays(t *testing.T) {
 				if got.Counts != nil {
 					assert.Empty(t, *got.Counts)
 				}
+				if got.Tags.IsSpecified() {
+					assert.Empty(t, got.Tags.MustGet())
+				}
 			})
+		})
+	}
+}
+
+// TestBindFormEncodedScalars: a property which is a single value is that
+// value under every encoding (the rows), whatever its type and whether it is
+// required, optional or nullable (the columns). A style only says how an
+// array or an object is laid out.
+func TestBindFormEncodedScalars(t *testing.T) {
+	type body struct {
+		Label   string                        `json:"label,omitempty"`
+		Count   *int                          `json:"count,omitempty"`
+		Day     types.Date                    `json:"day,omitempty"`
+		OptDay  *types.Date                   `json:"opt_day,omitempty"`
+		ID      types.UUID                    `json:"id,omitempty"`
+		Note    nullable.Nullable[string]     `json:"note,omitempty"`
+		NullDay nullable.Nullable[types.Date] `json:"null_day,omitempty"`
+	}
+	count := -8
+	day := types.Date{Time: time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)}
+	id := types.UUID{0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8}
+
+	columns := []struct {
+		name string
+		key  string
+		// value is the property as a form value, and json as the JSON an
+		// application/json encoding carries in its place.
+		value string
+		json  string
+		want  body
+	}{
+		{"string", "label", "a+b 7%, c|d", `"a+b 7%, c|d"`, body{Label: "a+b 7%, c|d"}},
+		{"optional integer", "count", "-8", `-8`, body{Count: &count}},
+		{"date", "day", "2026-12-02", `"2026-12-02"`, body{Day: day}},
+		{"optional date", "opt_day", "2026-12-02", `"2026-12-02"`, body{OptDay: &day}},
+		{"uuid", "id", id.String(), `"` + id.String() + `"`, body{ID: id}},
+		{"nullable string", "note", "x&y=z", `"x&y=z"`, body{Note: nullable.NewNullableWithValue("x&y=z")}},
+		{"nullable date", "null_day", "2026-12-02", `"2026-12-02"`, body{NullDay: nullable.NewNullableWithValue(day)}},
+	}
+
+	for _, row := range formEncodingRows() {
+		t.Run(row.name, func(t *testing.T) {
+			for _, column := range columns {
+				t.Run(column.name, func(t *testing.T) {
+					value := column.value
+					if row.encoding.ContentType != "" {
+						value = column.json
+					}
+					parsed, err := url.ParseQuery(url.Values{column.key: {value}}.Encode())
+					require.NoError(t, err)
+
+					var got body
+					require.NoError(t, BindForm(&got, parsed, nil, map[string]RequestBodyEncoding{column.key: row.encoding}))
+					assert.Equal(t, column.want, got)
+				})
+			}
 		})
 	}
 }
