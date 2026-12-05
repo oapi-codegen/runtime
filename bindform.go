@@ -323,9 +323,7 @@ func indexedElementsCount(form map[string][]string, files map[string][]*multipar
 	name += "["
 	maxIndex := -1
 	for k := range form {
-		if strings.HasPrefix(k, name) {
-			str := strings.TrimPrefix(k, name)
-			str = str[:strings.Index(str, "]")]
+		if str, ok := bracketKey(k, name); ok {
 			if idx, err := strconv.Atoi(str); err == nil {
 				if idx > maxIndex {
 					maxIndex = idx
@@ -334,9 +332,7 @@ func indexedElementsCount(form map[string][]string, files map[string][]*multipar
 		}
 	}
 	for k := range files {
-		if strings.HasPrefix(k, name) {
-			str := strings.TrimPrefix(k, name)
-			str = str[:strings.Index(str, "]")]
+		if str, ok := bracketKey(k, name); ok {
 			if idx, err := strconv.Atoi(str); err == nil {
 				if idx > maxIndex {
 					maxIndex = idx
@@ -345,6 +341,18 @@ func indexedElementsCount(form map[string][]string, files map[string][]*multipar
 		}
 	}
 	return maxIndex + 1
+}
+
+func bracketKey(formKey, prefix string) (string, bool) {
+	if !strings.HasPrefix(formKey, prefix) {
+		return "", false
+	}
+	inner := formKey[len(prefix):]
+	end := strings.Index(inner, "]")
+	if end < 0 {
+		return "", false
+	}
+	return inner[:end], true
 }
 
 func bindAdditionalProperties(additionalProperties reflect.Value, parentStruct reflect.Value, form map[string][]string, files map[string][]*multipart.FileHeader, name string) (bool, error) {
@@ -364,9 +372,7 @@ func bindAdditionalProperties(additionalProperties reflect.Value, parentStruct r
 
 	result := reflect.MakeMap(additionalProperties.Type())
 	for k := range form {
-		if strings.HasPrefix(k, name+"[") {
-			key := strings.TrimPrefix(k, name+"[")
-			key = key[:strings.Index(key, "]")]
+		if key, ok := bracketKey(k, name+"["); ok {
 			if _, ok := fieldsSet[key]; ok {
 				continue
 			}
@@ -380,9 +386,7 @@ func bindAdditionalProperties(additionalProperties reflect.Value, parentStruct r
 		}
 	}
 	for k := range files {
-		if strings.HasPrefix(k, name+"[") {
-			key := strings.TrimPrefix(k, name+"[")
-			key = key[:strings.Index(key, "]")]
+		if key, ok := bracketKey(k, name+"["); ok {
 			if _, ok := fieldsSet[key]; ok {
 				continue
 			}
@@ -415,15 +419,10 @@ func bindFormMap(v reflect.Value, form map[string][]string, files map[string][]*
 	seen := map[string]struct{}{}
 
 	process := func(formKey string) error {
-		if !strings.HasPrefix(formKey, prefix) {
+		innerKey, ok := bracketKey(formKey, prefix)
+		if !ok {
 			return nil
 		}
-		inner := strings.TrimPrefix(formKey, prefix)
-		end := strings.Index(inner, "]")
-		if end < 0 {
-			return nil
-		}
-		innerKey := inner[:end]
 		if _, ok := seen[innerKey]; ok {
 			return nil
 		}

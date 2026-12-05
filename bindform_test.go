@@ -380,6 +380,24 @@ func TestBindURLFormGenericMap(t *testing.T) {
 	})
 }
 
+func TestBindURLFormUnclosedBracketKey(t *testing.T) {
+	var body struct {
+		Topic []string `json:"topic"`
+		Obj   struct {
+			AdditionalProperties map[string]string `json:"-"`
+		} `json:"obj"`
+	}
+	form := url.Values{
+		"topic[":    {"x"},
+		"topic[0]":  {"a"},
+		"obj[":      {"y"},
+		"obj[name]": {"b"},
+	}
+	require.NoError(t, BindForm(&body, form, nil, nil))
+	assert.Equal(t, []string{"a"}, body.Topic)
+	assert.Equal(t, map[string]string{"name": "b"}, body.Obj.AdditionalProperties)
+}
+
 func TestBindMultipartForm(t *testing.T) {
 	var testStruct struct {
 		File     types.File    `json:"file"`
