@@ -176,3 +176,61 @@ func TestEmail_UnmarshalJSON_NullableEmail_Validation(t *testing.T) {
 		})
 	}
 }
+
+func TestEmail_UnmarshalJSON_OnlyAcceptsValuesThatRoundTrip(t *testing.T) {
+	type requiredEmail struct {
+		EmailField Email `json:"email"`
+	}
+
+	testCases := map[string]struct {
+		jsonStr string
+		want    Email
+		wantErr error
+	}{
+		"plain address": {jsonStr: `{"email":"user@example.com"}`, want: "user@example.com"},
+		"display name is dropped": {
+			jsonStr: `{"email":"Gaben <gaben@valvesoftware.com>"}`,
+			want:    "gaben@valvesoftware.com",
+		},
+		"quoted local part with a space": {jsonStr: `{"email":"\"a b\"@example.com"}`, wantErr: ErrValidationEmail},
+		"quoted local part with an at sign": {
+			jsonStr: `{"email":"\"a@b\"@example.com"}`,
+			wantErr: ErrValidationEmail,
+		},
+		"quoted local part with a comma": {jsonStr: `{"email":"\"a,b\"@example.com"}`, wantErr: ErrValidationEmail},
+		"quoted local part with a leading space": {
+			jsonStr: `{"email":"\" x\"@example.com"}`,
+			wantErr: ErrValidationEmail,
+		},
+		"quoted local part with a backslash": {
+			jsonStr: `{"email":"\"a\\\\\"@example.com"}`,
+			wantErr: ErrValidationEmail,
+		},
+		"quoted local part with angle brackets": {
+			jsonStr: `{"email":"\"a>,<b\"@example.com"}`,
+			wantErr: ErrValidationEmail,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var got requiredEmail
+			err := json.Unmarshal([]byte(tc.jsonStr), &got)
+			if tc.wantErr != nil {
+				assert.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tc.want, got.EmailField)
+
+			// Whatever Unmarshal accepts, Marshal accepts, and the result parses back to the same value.
+			out, err := json.Marshal(got)
+			assert.NoError(t, err)
+			var again requiredEmail
+			assert.NoError(t, json.Unmarshal(out, &again))
+			assert.Equal(t, got.EmailField, again.EmailField)
+		})
+	}
+}
