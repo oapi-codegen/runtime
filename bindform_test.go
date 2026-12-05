@@ -1162,9 +1162,48 @@ func TestBindFormArrayBounds(t *testing.T) {
 		assert.ErrorContains(t, err, "'topics' has no element at index 1")
 	})
 
-	// Only an index written the way MarshalForm writes one names an element.
+	// BindFormAllowsArrayGaps takes the highest index at its word, as BindForm
+	// did before it refused a gap, and leaves what the form does not name at
+	// its zero value.
+	t.Run("gaps allowed", func(t *testing.T) {
+		BindFormAllowsArrayGaps = true
+		t.Cleanup(func() { BindFormAllowsArrayGaps = false })
+
+		got, err := bind(t, "topics[0]=a&topics[2]=c&topics=d&items[1][name]=b&tags[1]=a", nil)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"a", "", "c", "d"}, got.Topics)
+		assert.Equal(t, &[]item{{}, {"b"}}, got.Items)
+		assert.Equal(t, nullable.NewNullableWithValue([]string{"", "a"}), got.Tags)
+
+		form, err := makeMultipartFilesForm([]fileData{{field: "files[1]", filename: "a.txt", content: []byte("a")}})
+		require.NoError(t, err)
+		var files body
+		require.NoError(t, BindForm(&files, form.Value, form.File, nil))
+		require.Len(t, files.Files, 2)
+		assert.Equal(t, "a.txt", files.Files[1].Filename())
+
+		no := false
+		got, err = bind(t, "topics[0]=a&topics[2]=c", map[string]RequestBodyEncoding{"topics": {Style: "form", Explode: &no}})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"a", "", "c"}, got.Topics)
+
+		// A form without a gap binds as it does by default.
+		got, err = bind(t, "items[2][name]=c&items[0][name]=a&items[1][name]=b", nil)
+		require.NoError(t, err)
+		assert.Equal(t, &[]item{{"a"}, {"b"}, {"c"}}, got.Items)
+	})
+
+	// Only an index written the way MarshalForm writes one names an element,
+	// with or without gaps.
 	t.Run("keys which are not indexes", func(t *testing.T) {
-		got, err := bind(t, "topics[0]=a&topics[-1]=b&topics[01]=c&topics[%2B1]=d&topics[x]=e&topics[1.0]=f", nil)
+		const query = "topics[0]=a&topics[-1]=b&topics[01]=c&topics[%2B1]=d&topics[x]=e&topics[1.0]=f"
+		got, err := bind(t, query, nil)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"a"}, got.Topics)
+
+		BindFormAllowsArrayGaps = true
+		t.Cleanup(func() { BindFormAllowsArrayGaps = false })
+		got, err = bind(t, query, nil)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"a"}, got.Topics)
 	})

@@ -280,3 +280,21 @@ Indexes have to run from `0` without a gap. `topic[0]=a&topic[2]=c` is an
 error, rather than an array with an empty element in the middle. An array is
 as long as its highest index says, so this keeps what a request can make the
 server allocate in proportion to what it sends.
+
+Before v1.10.0 a gap was accepted, and the elements a form did not name were
+left empty. To accept such forms again, set this once during program
+initialization (it is not safe to mutate concurrently with in-flight
+requests):
+
+```go
+func init() {
+    runtime.BindFormAllowsArrayGaps = true
+}
+```
+
+> [!WARNING]
+> With this set, a request decides how much memory the server allocates. The
+> 20-byte body `topic[4000000]=a` allocates four million elements, and a larger
+> index allocates more, until the process runs out of memory. Anyone who can
+> send a form body can do that. Set it only where every client is trusted, or
+> where something in front of `BindForm` has already refused such a form.

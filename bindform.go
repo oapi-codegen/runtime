@@ -55,6 +55,27 @@ func formFieldTag(f reflect.StructField) string {
 // not safe to mutate concurrently with in-flight requests.
 var MarshalFormIgnoresTextMarshaler bool
 
+// BindFormAllowsArrayGaps restores how BindForm read an array whose indexes
+// skip some, as in topic[0]=a&topic[2]=c, before it learned to refuse one.
+//
+// By default the indexes of an array have to run from zero without a gap, and
+// a form which skips one is an error. When this is set, the array is as long
+// as its highest index says, and the elements the form does not name are left
+// at their zero value: the form above binds as ["a", "", "c"].
+//
+// Setting it lets a request decide how much memory the server allocates. A
+// single short key such as topic[4000000]=a makes BindForm allocate four
+// million elements, and a larger index allocates more, until the process runs
+// out of memory. Anyone who can send a form body can do that, so set this
+// only where every client is trusted, or where something in front of BindForm
+// has already refused such a form.
+//
+// Only an index as strconv.Itoa writes it names an element either way.
+//
+// Like DefaultQueryEncoder, set it once during program initialization; it is
+// not safe to mutate concurrently with in-flight requests.
+var BindFormAllowsArrayGaps bool
+
 type RequestBodyEncoding struct {
 	ContentType string
 	Style       string
@@ -471,15 +492,22 @@ func bindFormImpl(v reflect.Value, data *formData, name string) (bool, error) {
 // its highest index says, so a form which could skip indexes could ask for
 // an array of any length with a single key. Without gaps the array is never
 // longer than the number of keys which were sent for it.
+// BindFormAllowsArrayGaps gives that up, and takes the highest index at its
+// word.
 //
 // Only an index as strconv.Itoa writes it counts. Any other key, such as
 // name[-1] or name[01], is not read as an element.
 func indexedElementsCount(data *formData, name string) (int, error) {
 	indexes := map[int]struct{}{}
+	highest := -1
 	for str := range data.bracketed(name) {
 		if idx, err := strconv.Atoi(str); err == nil && idx >= 0 && strconv.Itoa(idx) == str {
 			indexes[idx] = struct{}{}
+			highest = max(highest, idx)
 		}
+	}
+	if BindFormAllowsArrayGaps {
+		return highest + 1, nil
 	}
 	for i := range len(indexes) {
 		if _, ok := indexes[i]; !ok {
