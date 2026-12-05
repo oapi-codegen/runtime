@@ -2,7 +2,10 @@ package runtime
 
 import (
 	"bytes"
+	"fmt"
 	"mime/multipart"
+	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
@@ -73,17 +76,33 @@ func TestBindURLForm(t *testing.T) {
 type formEncodingRow struct {
 	name     string
 	encoding RequestBodyEncoding
+	// none is the row for a property with no encoding at all.
+	none bool
 	// delimiter separates the elements of an array which the encoding
 	// writes as a single value, and is empty for one which it does not.
 	delimiter string
 }
 
-// formEncodingRows is every one of them: each style with explode unset, on
-// and off, the entry which sets neither, and a JSON content type. They are the
-// rows of the bind half of oapi-codegen issue #2676, in the tests below.
+// encodings gives the row's encoding to each of the named properties.
+func (row formEncodingRow) encodings(properties ...string) map[string]RequestBodyEncoding {
+	if row.none {
+		return nil
+	}
+	encodings := make(map[string]RequestBodyEncoding, len(properties))
+	for _, property := range properties {
+		encodings[property] = row.encoding
+	}
+	return encodings
+}
+
+// formEncodingRows is every one of them: none, the entry which sets neither
+// style nor explode, each style with explode unset, on and off, and a JSON
+// content type. They are the rows of the matrix tests below, which cover
+// oapi-codegen issue #2676 and runtime issue #202.
 func formEncodingRows() []formEncodingRow {
 	yes, no := true, false
 	return []formEncodingRow{
+		{name: "no encoding", none: true},
 		{name: "no style", encoding: RequestBodyEncoding{}},
 		{name: "form", encoding: RequestBodyEncoding{Style: "form"}},
 		{name: "form/explode", encoding: RequestBodyEncoding{Style: "form", Explode: &yes}},
@@ -108,7 +127,6 @@ func formEncodingRows() []formEncodingRow {
 // nullable.
 func TestBindFormEncodedArrays(t *testing.T) {
 	// Topics is named by its form tag, which is also the key of its encoding.
-	// Tags is the same array behind a nullable wrapper.
 	type body struct {
 		Topics []string                    `form:"topics" json:"renamedTopics"`
 		Counts *[]int                      `json:"counts,omitempty"`
@@ -117,36 +135,28 @@ func TestBindFormEncodedArrays(t *testing.T) {
 
 	// The elements hold characters which form encoding escapes, and none
 	// which a style delimits by.
-	sent := body{Topics: []string{"a+b", "7%off", "x&y=z"}, Counts: &[]int{3, 0, -8}}
+	topics := []string{"a+b", "7%off", "x&y=z"}
 	counts := []string{"3", "0", "-8"}
-	want := sent
-	want.Tags = nullable.NewNullableWithValue(sent.Topics)
+	want := body{Topics: topics, Counts: &[]int{3, 0, -8}, Tags: nullable.NewNullableWithValue(topics)}
 
 	// MarshalForm's default, which is also what clients generated before
 	// encodings were honored send for every property.
-	indexed, err := MarshalForm(sent, nil)
+	indexed, err := MarshalForm(want, nil)
 	require.NoError(t, err)
 
 	// bind reads a body from values which have been over the wire.
-	// MarshalForm can't write a nullable property yet (runtime issue #202),
-	// so tags arrives as a copy of whatever was written for topics.
 	bind := func(t *testing.T, values url.Values, encodings map[string]RequestBodyEncoding) (body, error) {
 		t.Helper()
 		parsed, err := url.ParseQuery(values.Encode())
 		require.NoError(t, err)
-		for key, value := range parsed {
-			if suffix, ok := strings.CutPrefix(key, "topics"); ok {
-				parsed["tags"+suffix] = value
-			}
-		}
 		var got body
 		return got, BindForm(&got, parsed, nil, encodings)
 	}
 
 	for _, row := range formEncodingRows() {
-		encodings := map[string]RequestBodyEncoding{"topics": row.encoding, "counts": row.encoding, "tags": row.encoding}
+		encodings := row.encodings("topics", "counts", "tags")
 		t.Run(row.name, func(t *testing.T) {
-			declared, err := MarshalForm(sent, encodings)
+			declared, err := MarshalForm(want, encodings)
 			require.NoError(t, err)
 
 			columns := []struct {
@@ -155,7 +165,7 @@ func TestBindFormEncodedArrays(t *testing.T) {
 			}{
 				{"as declared", declared},
 				{"indexed keys", indexed},
-				{"bracketed keys", url.Values{"topics[]": sent.Topics, "counts[]": counts}},
+				{"bracketed keys", url.Values{"topics[]": topics, "counts[]": counts, "tags[]": topics}},
 			}
 			if row.encoding.ContentType == "" {
 				// A JSON value can't be spread over several keys. Every other
@@ -164,7 +174,7 @@ func TestBindFormEncodedArrays(t *testing.T) {
 				columns = append(columns, struct {
 					name   string
 					values url.Values
-				}{"repeated keys", url.Values{"topics": sent.Topics, "counts": counts}})
+				}{"repeated keys", url.Values{"topics": topics, "counts": counts, "tags": topics}})
 			}
 			for _, column := range columns {
 				t.Run(column.name, func(t *testing.T) {
@@ -179,7 +189,7 @@ func TestBindFormEncodedArrays(t *testing.T) {
 			// other serialization keeps its elements whole.
 			t.Run("delimiters inside elements", func(t *testing.T) {
 				elements := []string{"a,b", "c d", "e|f"}
-				values, err := MarshalForm(body{Topics: elements}, encodings)
+				values, err := MarshalForm(body{Topics: elements, Tags: nullable.NewNullableWithValue(elements)}, encodings)
 				require.NoError(t, err)
 				got, err := bind(t, values, encodings)
 				require.NoError(t, err)
@@ -196,7 +206,8 @@ func TestBindFormEncodedArrays(t *testing.T) {
 			// delimited, as [] in JSON and not at all otherwise. Each of
 			// those binds without an error, to an array with no elements.
 			t.Run("empty array", func(t *testing.T) {
-				values, err := MarshalForm(body{Topics: []string{}, Counts: &[]int{}}, encodings)
+				empty := body{Topics: []string{}, Counts: &[]int{}, Tags: nullable.NewNullableWithValue([]string{})}
+				values, err := MarshalForm(empty, encodings)
 				require.NoError(t, err)
 				got, err := bind(t, values, encodings)
 				require.NoError(t, err)
@@ -212,23 +223,29 @@ func TestBindFormEncodedArrays(t *testing.T) {
 	}
 }
 
-// TestBindFormEncodedScalars: a property which is a single value is that
-// value under every encoding (the rows), whatever its type and whether it is
-// required, optional or nullable (the columns). A style only says how an
-// array or an object is laid out.
-func TestBindFormEncodedScalars(t *testing.T) {
+// TestFormEncodedScalars: a property which is a single value is written as
+// that value and read back from it under every encoding (the rows), whatever
+// it is made of and whether it is required, optional or nullable (the
+// columns). A style only says how an array or an object is laid out.
+func TestFormEncodedScalars(t *testing.T) {
 	type body struct {
-		Label   string                        `json:"label,omitempty"`
-		Count   *int                          `json:"count,omitempty"`
-		Day     types.Date                    `json:"day,omitempty"`
-		OptDay  *types.Date                   `json:"opt_day,omitempty"`
-		ID      types.UUID                    `json:"id,omitempty"`
-		Note    nullable.Nullable[string]     `json:"note,omitempty"`
-		NullDay nullable.Nullable[types.Date] `json:"null_day,omitempty"`
+		Label    string                        `json:"label,omitempty"`
+		Count    *int                          `json:"count,omitempty"`
+		Day      types.Date                    `json:"day,omitempty"`
+		OptDay   *types.Date                   `json:"opt_day,omitempty"`
+		At       time.Time                     `json:"at,omitempty"`
+		ID       types.UUID                    `json:"id,omitempty"`
+		Addr     netip.Addr                    `json:"addr,omitempty"`
+		IP       net.IP                        `json:"ip,omitempty"`
+		Note     nullable.Nullable[string]     `json:"note,omitempty"`
+		NullDay  nullable.Nullable[types.Date] `json:"null_day,omitempty"`
+		NullAddr nullable.Nullable[netip.Addr] `json:"null_addr,omitempty"`
 	}
 	count := -8
 	day := types.Date{Time: time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)}
+	at := time.Date(2026, 12, 2, 10, 30, 0, 0, time.UTC)
 	id := types.UUID{0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8}
+	addr := netip.MustParseAddr("192.0.2.1")
 
 	columns := []struct {
 		name string
@@ -237,31 +254,42 @@ func TestBindFormEncodedScalars(t *testing.T) {
 		// application/json encoding carries in its place.
 		value string
 		json  string
-		want  body
+		body  body
 	}{
 		{"string", "label", "a+b 7%, c|d", `"a+b 7%, c|d"`, body{Label: "a+b 7%, c|d"}},
 		{"optional integer", "count", "-8", `-8`, body{Count: &count}},
 		{"date", "day", "2026-12-02", `"2026-12-02"`, body{Day: day}},
 		{"optional date", "opt_day", "2026-12-02", `"2026-12-02"`, body{OptDay: &day}},
+		{"date-time", "at", "2026-12-02T10:30:00Z", `"2026-12-02T10:30:00Z"`, body{At: at}},
 		{"uuid", "id", id.String(), `"` + id.String() + `"`, body{ID: id}},
-		{"nullable string", "note", "x&y=z", `"x&y=z"`, body{Note: nullable.NewNullableWithValue("x&y=z")}},
+		// A struct and a slice which are neither an object nor an array,
+		// because they read and write themselves as text.
+		{"text struct", "addr", "192.0.2.1", `"192.0.2.1"`, body{Addr: addr}},
+		{"text slice", "ip", "192.0.2.1", `"192.0.2.1"`, body{IP: net.ParseIP("192.0.2.1")}},
+		{"nullable string", "note", "a+b=7%", `"a+b=7%"`, body{Note: nullable.NewNullableWithValue("a+b=7%")}},
 		{"nullable date", "null_day", "2026-12-02", `"2026-12-02"`, body{NullDay: nullable.NewNullableWithValue(day)}},
+		{"nullable text struct", "null_addr", "192.0.2.1", `"192.0.2.1"`, body{NullAddr: nullable.NewNullableWithValue(addr)}},
 	}
 
 	for _, row := range formEncodingRows() {
 		t.Run(row.name, func(t *testing.T) {
 			for _, column := range columns {
 				t.Run(column.name, func(t *testing.T) {
+					encodings := row.encodings(column.key)
 					value := column.value
 					if row.encoding.ContentType != "" {
 						value = column.json
 					}
-					parsed, err := url.ParseQuery(url.Values{column.key: {value}}.Encode())
-					require.NoError(t, err)
 
+					wire, err := MarshalForm(column.body, encodings)
+					require.NoError(t, err)
+					assert.Equal(t, url.Values{column.key: {value}}, wire)
+
+					parsed, err := url.ParseQuery(wire.Encode())
+					require.NoError(t, err)
 					var got body
-					require.NoError(t, BindForm(&got, parsed, nil, map[string]RequestBodyEncoding{column.key: row.encoding}))
-					assert.Equal(t, column.want, got)
+					require.NoError(t, BindForm(&got, parsed, nil, encodings))
+					assert.Equal(t, column.body, got)
 				})
 			}
 		})
@@ -731,4 +759,468 @@ func TestFormTagPreferredOverJSONTag(t *testing.T) {
 	want := src
 	want.FormSkipped = ""
 	assert.Equal(t, want, dst)
+}
+
+// TestBindFormUnclosedBracket covers runtime issue #202: a form key whose
+// bracket is never closed is not one of the keys BindForm reads, and used to
+// panic where it was cut at the missing bracket.
+func TestBindFormUnclosedBracket(t *testing.T) {
+	type object struct {
+		Role                 string            `json:"role"`
+		AdditionalProperties map[string]string `json:"-"`
+	}
+	type body struct {
+		Topics []string       `json:"topics"`
+		Object object         `json:"object"`
+		Counts map[string]int `json:"counts"`
+		Files  []types.File   `json:"files"`
+	}
+
+	t.Run("values", func(t *testing.T) {
+		var got body
+		require.NoError(t, BindForm(&got, url.Values{
+			"topics[":   {"a"},
+			"topics[0":  {"a"},
+			"object[":   {"a"},
+			"object[k":  {"a"},
+			"counts[":   {"1"},
+			"topics[0]": {"news"},
+		}, nil, nil))
+		assert.Equal(t, body{Topics: []string{"news"}}, got)
+	})
+
+	t.Run("files", func(t *testing.T) {
+		form, err := makeMultipartFilesForm([]fileData{
+			{field: "files[", filename: "a.txt", content: []byte("a")},
+			{field: "object[", filename: "b.txt", content: []byte("b")},
+		})
+		require.NoError(t, err)
+		var got body
+		require.NoError(t, BindForm(&got, form.Value, form.File, nil))
+		assert.Equal(t, body{}, got)
+	})
+}
+
+// TestBindFormAdditionalPropertyFile covers a file sent under a key which the
+// object does not declare. It used to panic, storing a pointer in the map.
+func TestBindFormAdditionalPropertyFile(t *testing.T) {
+	type object struct {
+		AdditionalProperties map[string]types.File `json:"-"`
+	}
+	var got struct {
+		Object object `json:"object"`
+	}
+	form, err := makeMultipartFilesForm([]fileData{{field: "object[extra]", filename: "a.txt", content: []byte("abc")}})
+	require.NoError(t, err)
+	require.NoError(t, BindForm(&got, form.Value, form.File, nil))
+
+	require.Contains(t, got.Object.AdditionalProperties, "extra")
+	file := got.Object.AdditionalProperties["extra"]
+	assert.Equal(t, "a.txt", file.Filename())
+}
+
+// TestBindFormAny covers runtime issue #202: a property with no type of its
+// own is bound as BindStringToObject binds an `any`, whatever that is, and
+// used to panic. An absent one is left alone.
+func TestBindFormAny(t *testing.T) {
+	type body struct {
+		Any any `json:"any"`
+	}
+
+	var want any
+	wantErr := BindStringToObject("x", &want)
+
+	var got body
+	err := BindForm(&got, url.Values{"any": {"x"}}, nil, nil)
+	if wantErr != nil {
+		assert.EqualError(t, err, wantErr.Error())
+	} else {
+		require.NoError(t, err)
+	}
+	assert.Equal(t, want, got.Any)
+
+	got = body{}
+	require.NoError(t, BindForm(&got, url.Values{"other": {"x"}}, nil, nil))
+	assert.Nil(t, got.Any)
+
+	// A destination which the caller supplies behind the interface is bound
+	// as what it is.
+	var count int
+	got = body{Any: &count}
+	require.NoError(t, BindForm(&got, url.Values{"any": {"5"}}, nil, nil))
+	assert.Equal(t, 5, count)
+}
+
+// TestMarshalFormValues covers runtime issue #202 for the default, bracketed
+// serialization: what MarshalForm writes for the kinds of property which it
+// used to drop, mangle or panic on, and that BindForm reads each one back.
+func TestMarshalFormValues(t *testing.T) {
+	type object struct {
+		Role                 string         `json:"role"`
+		AdditionalProperties map[string]int `json:"-"`
+	}
+	type body struct {
+		Day      *types.Date                   `json:"day,omitempty"`
+		Days     []types.Date                  `json:"days,omitempty"`
+		At       *time.Time                    `json:"at,omitempty"`
+		Since    map[string]types.Date         `json:"since,omitempty"`
+		Counts   map[string]int                `json:"counts,omitempty"`
+		Labels   map[int]string                `json:"labels,omitempty"`
+		Object   *object                       `json:"object,omitempty"`
+		Note     nullable.Nullable[string]     `json:"note,omitempty"`
+		NullDays nullable.Nullable[[]int]      `json:"null_days,omitempty"`
+		NullObj  nullable.Nullable[object]     `json:"null_obj,omitempty"`
+		Any      any                           `json:"any,omitempty"`
+		Bytes    []byte                        `json:"bytes,omitempty"`
+		NullDay  nullable.Nullable[types.Date] `json:"null_day,omitempty"`
+	}
+	day := types.Date{Time: time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)}
+	at := time.Date(2026, 12, 2, 10, 30, 0, 0, time.UTC)
+
+	testCases := []struct {
+		name     string
+		body     body
+		expected url.Values
+		// bound is what BindForm reads back, where that is not the body
+		// which was sent.
+		bound *body
+	}{
+		{
+			name:     "date",
+			body:     body{Day: &day},
+			expected: url.Values{"day": {"2026-12-02"}},
+		},
+		{
+			name:     "array of dates",
+			body:     body{Days: []types.Date{day, day}},
+			expected: url.Values{"days[0]": {"2026-12-02"}, "days[1]": {"2026-12-02"}},
+		},
+		{
+			name:     "date-time",
+			body:     body{At: &at},
+			expected: url.Values{"at": {"2026-12-02T10:30:00Z"}},
+		},
+		{
+			name:     "map",
+			body:     body{Counts: map[string]int{"a": 1, "b": 2}, Labels: map[int]string{7: "seven"}},
+			expected: url.Values{"counts[a]": {"1"}, "counts[b]": {"2"}, "labels[7]": {"seven"}},
+		},
+		{
+			name:     "map of dates",
+			body:     body{Since: map[string]types.Date{"a": day}},
+			expected: url.Values{"since[a]": {"2026-12-02"}},
+		},
+		{
+			name:     "object with additional properties",
+			body:     body{Object: &object{Role: "admin", AdditionalProperties: map[string]int{"age": 3}}},
+			expected: url.Values{"object[role]": {"admin"}, "object[age]": {"3"}},
+		},
+		{
+			name:     "nullable value",
+			body:     body{Note: nullable.NewNullableWithValue("x"), NullDay: nullable.NewNullableWithValue(day)},
+			expected: url.Values{"note": {"x"}, "null_day": {"2026-12-02"}},
+		},
+		{
+			name:     "nullable array",
+			body:     body{NullDays: nullable.NewNullableWithValue([]int{1, 2})},
+			expected: url.Values{"null_days[0]": {"1"}, "null_days[1]": {"2"}},
+		},
+		{
+			name:     "nullable object",
+			body:     body{NullObj: nullable.NewNullableWithValue(object{Role: "admin"})},
+			expected: url.Values{"null_obj[role]": {"admin"}},
+		},
+		{
+			// A form has no way to say null, so a null property is not
+			// sent, and reads back as unspecified.
+			name:     "null",
+			body:     body{Note: nullable.NewNullNullable[string](), NullDays: nullable.NewNullNullable[[]int]()},
+			expected: url.Values{},
+			bound:    &body{},
+		},
+		{
+			// A byte slice is an array of integers to the form code, which
+			// has no format to tell it otherwise.
+			name:     "bytes",
+			body:     body{Bytes: []byte("hi")},
+			expected: url.Values{"bytes[0]": {"104"}, "bytes[1]": {"105"}},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			marshaled, err := MarshalForm(tc.body, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, marshaled)
+
+			parsed, err := url.ParseQuery(marshaled.Encode())
+			require.NoError(t, err)
+			want := tc.body
+			if tc.bound != nil {
+				want = *tc.bound
+			}
+			var got body
+			require.NoError(t, BindForm(&got, parsed, nil, nil))
+			assert.Equal(t, want, got)
+		})
+	}
+
+	// An `any` which holds a value is written as that value, and what it
+	// reads back as is up to TestBindFormAny. One which holds nothing is not
+	// written, and used to panic.
+	t.Run("any", func(t *testing.T) {
+		marshaled, err := MarshalForm(body{Any: 5}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, url.Values{"any": {"5"}}, marshaled)
+
+		marshaled, err = MarshalForm(struct {
+			Any any `json:"any"`
+		}{}, nil)
+		require.NoError(t, err)
+		assert.Empty(t, marshaled)
+	})
+
+	// With a style a byte slice is an array of integers too. It used to
+	// panic, or be written as a UUID when it happened to hold 16 bytes.
+	t.Run("styled bytes", func(t *testing.T) {
+		for _, bytes := range [][]byte{[]byte("hi"), []byte("0123456789abcdef")} {
+			encodings := map[string]RequestBodyEncoding{"bytes": {Style: "form"}}
+			marshaled, err := MarshalForm(body{Bytes: bytes}, encodings)
+			require.NoError(t, err)
+			require.Len(t, marshaled["bytes"], len(bytes))
+
+			var got body
+			require.NoError(t, BindForm(&got, marshaled, nil, encodings))
+			assert.Equal(t, bytes, got.Bytes)
+		}
+	})
+}
+
+// textPoint is a struct which serializes itself as text, and also has fields
+// which MarshalForm could walk.
+type textPoint struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+}
+
+func (p textPoint) MarshalText() ([]byte, error) {
+	return fmt.Appendf(nil, "%d;%d", p.X, p.Y), nil
+}
+
+func (p *textPoint) UnmarshalText(text []byte) error {
+	_, err := fmt.Sscanf(string(text), "%d;%d", &p.X, &p.Y)
+	return err
+}
+
+// TestMarshalFormIgnoresTextMarshaler: a type which marshals itself as text
+// is written as that text, and the setting restores the layout it had before
+// runtime issue #202, as the array or object it is made of. BindForm reads
+// either without a setting.
+func TestMarshalFormIgnoresTextMarshaler(t *testing.T) {
+	type body struct {
+		IP    net.IP      `json:"ip,omitempty"`
+		Point *textPoint  `json:"point,omitempty"`
+		Addr  *netip.Addr `json:"addr,omitempty"`
+		Day   *types.Date `json:"day,omitempty"`
+		At    *time.Time  `json:"at,omitempty"`
+		ID    *types.UUID `json:"id,omitempty"`
+	}
+	addr := netip.MustParseAddr("192.0.2.1")
+	day := types.Date{Time: time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)}
+	at := time.Date(2026, 12, 2, 10, 30, 0, 0, time.UTC)
+	id := types.UUID{0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8}
+
+	testCases := []struct {
+		name string
+		body body
+		// text is what MarshalForm writes by default, and parts what it
+		// writes when it does not ask the type for its text.
+		text  url.Values
+		parts url.Values
+		// unread marks a type which has no parts to write, so that with the
+		// setting it is not sent at all.
+		unread bool
+	}{
+		{
+			name:  "slice",
+			body:  body{IP: net.IP{192, 0, 2, 1}},
+			text:  url.Values{"ip": {"192.0.2.1"}},
+			parts: url.Values{"ip[0]": {"192"}, "ip[1]": {"0"}, "ip[2]": {"2"}, "ip[3]": {"1"}},
+		},
+		{
+			name:  "struct with fields",
+			body:  body{Point: &textPoint{X: 3, Y: -8}},
+			text:  url.Values{"point": {"3;-8"}},
+			parts: url.Values{"point[x]": {"3"}, "point[y]": {"-8"}},
+		},
+		{
+			name:   "struct without fields",
+			body:   body{Addr: &addr},
+			text:   url.Values{"addr": {"192.0.2.1"}},
+			parts:  url.Values{},
+			unread: true,
+		},
+		{
+			// Times, dates and UUIDs are not affected by the setting.
+			name:  "known types",
+			body:  body{Day: &day, At: &at, ID: &id},
+			text:  url.Values{"day": {"2026-12-02"}, "at": {"2026-12-02T10:30:00Z"}, "id": {id.String()}},
+			parts: url.Values{"day": {"2026-12-02"}, "at": {"2026-12-02T10:30:00Z"}, "id": {id.String()}},
+		},
+	}
+
+	roundTrip := func(t *testing.T, sent body, expected url.Values, want body) {
+		t.Helper()
+		marshaled, err := MarshalForm(sent, nil)
+		require.NoError(t, err)
+		assert.Equal(t, expected, marshaled)
+
+		parsed, err := url.ParseQuery(marshaled.Encode())
+		require.NoError(t, err)
+		var got body
+		require.NoError(t, BindForm(&got, parsed, nil, nil))
+		// net.IP holds an address in 4 bytes or in 16, so compare its text.
+		assert.Equal(t, want.IP.String(), got.IP.String())
+		want.IP, got.IP = nil, nil
+		assert.Equal(t, want, got)
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("default", func(t *testing.T) {
+				roundTrip(t, tc.body, tc.text, tc.body)
+			})
+			t.Run("ignoring TextMarshaler", func(t *testing.T) {
+				MarshalFormIgnoresTextMarshaler = true
+				t.Cleanup(func() { MarshalFormIgnoresTextMarshaler = false })
+
+				want := tc.body
+				if tc.unread {
+					want = body{}
+				}
+				roundTrip(t, tc.body, tc.parts, want)
+			})
+		})
+	}
+
+	// A property with a style is written as text either way, as it has been
+	// since styles were honored.
+	t.Run("styled", func(t *testing.T) {
+		MarshalFormIgnoresTextMarshaler = true
+		t.Cleanup(func() { MarshalFormIgnoresTextMarshaler = false })
+
+		marshaled, err := MarshalForm(body{IP: net.IP{192, 0, 2, 1}}, map[string]RequestBodyEncoding{"ip": {Style: "form"}})
+		require.NoError(t, err)
+		assert.Equal(t, url.Values{"ip": {"192.0.2.1"}}, marshaled)
+	})
+}
+
+// TestBindFormArrayBounds: what a form can make BindForm allocate for an
+// array is bounded by what it sends. An index names a position, and an array
+// is as long as its highest index says, so indexes may not skip any.
+func TestBindFormArrayBounds(t *testing.T) {
+	type item struct {
+		Name string `json:"name"`
+	}
+	type body struct {
+		Topics []string                    `json:"topics"`
+		Items  *[]item                     `json:"items,omitempty"`
+		Tags   nullable.Nullable[[]string] `json:"tags,omitempty"`
+		Files  []types.File                `json:"files"`
+	}
+	bind := func(t *testing.T, query string, encodings map[string]RequestBodyEncoding) (body, error) {
+		t.Helper()
+		form, err := url.ParseQuery(query)
+		require.NoError(t, err)
+		var got body
+		return got, BindForm(&got, form, nil, encodings)
+	}
+
+	t.Run("gaps", func(t *testing.T) {
+		for query, missing := range map[string]string{
+			"topics[1]=a":                         "'topics' has no element at index 0",
+			"topics[0]=a&topics[2]=c":             "'topics' has no element at index 1",
+			"topics[0]=a&topics[1]=b&topics[9]=j": "'topics' has no element at index 2",
+			// A single key can't ask for an array of any length.
+			"topics[1099511627776]=a":           "'topics' has no element at index 0",
+			"items[0][name]=a&items[2][name]=c": "'items' has no element at index 1",
+			"tags[1]=a":                         "'tags' has no element at index 0",
+			"topics[0]=a&topics[2]=c&topics=d":  "'topics' has no element at index 1",
+		} {
+			_, err := bind(t, query, nil)
+			assert.ErrorContains(t, err, missing, query)
+		}
+
+		form, err := makeMultipartFilesForm([]fileData{{field: "files[1]", filename: "a.txt", content: []byte("a")}})
+		require.NoError(t, err)
+		var got body
+		assert.ErrorContains(t, BindForm(&got, form.Value, form.File, nil), "'files' has no element at index 0")
+
+		// The same holds for a property with an encoding, which falls back to
+		// indexed keys when its plain key is absent.
+		no := false
+		_, err = bind(t, "topics[0]=a&topics[2]=c", map[string]RequestBodyEncoding{"topics": {Style: "form", Explode: &no}})
+		assert.ErrorContains(t, err, "'topics' has no element at index 1")
+	})
+
+	// Only an index written the way MarshalForm writes one names an element.
+	t.Run("keys which are not indexes", func(t *testing.T) {
+		got, err := bind(t, "topics[0]=a&topics[-1]=b&topics[01]=c&topics[%2B1]=d&topics[x]=e&topics[1.0]=f", nil)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"a"}, got.Topics)
+	})
+
+	t.Run("in any order", func(t *testing.T) {
+		got, err := bind(t, "items[2][name]=c&items[0][name]=a&items[1][name]=b", nil)
+		require.NoError(t, err)
+		assert.Equal(t, &[]item{{"a"}, {"b"}, {"c"}}, got.Items)
+	})
+}
+
+// TestBindFormScalesWithRequest: binding takes time in proportion to the size
+// of the form. Each nested array, map or set of additional properties used to
+// be found by looking through every key of the form, so an array of objects
+// which hold one took time in proportion to the square of it: seconds for a
+// megabyte, where this is milliseconds. The deadline is far from both.
+func TestBindFormScalesWithRequest(t *testing.T) {
+	type object struct {
+		Name                 string            `json:"name"`
+		AdditionalProperties map[string]string `json:"-"`
+	}
+	type item struct {
+		Tags   []string       `json:"tags"`
+		Counts map[string]int `json:"counts"`
+		Object object         `json:"object"`
+	}
+	type body struct {
+		Items []item `json:"items"`
+		// One additional property with many keys under it used to be bound
+		// once for each of them.
+		Object struct {
+			AdditionalProperties map[string][]string `json:"-"`
+		} `json:"object"`
+	}
+
+	const n = 50000
+	form := url.Values{}
+	for i := range n {
+		form.Set(fmt.Sprintf("items[%d][tags][0]", i), "a")
+		form.Set(fmt.Sprintf("items[%d][counts][k]", i), "1")
+		form.Set(fmt.Sprintf("items[%d][object][extra]", i), "b")
+		form.Set(fmt.Sprintf("object[extra][%d]", i), "c")
+	}
+
+	var got body
+	start := time.Now()
+	require.NoError(t, BindForm(&got, form, nil, nil))
+	assert.Less(t, time.Since(start), 10*time.Second)
+
+	require.Len(t, got.Items, n)
+	last := item{
+		Tags:   []string{"a"},
+		Counts: map[string]int{"k": 1},
+		Object: object{AdditionalProperties: map[string]string{"extra": "b"}},
+	}
+	assert.Equal(t, last, got.Items[0])
+	assert.Equal(t, last, got.Items[n-1])
+	assert.Len(t, got.Object.AdditionalProperties["extra"], n)
 }

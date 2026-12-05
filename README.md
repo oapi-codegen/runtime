@@ -244,3 +244,39 @@ validates as `role: user` but a second `encoding/json` decode binds
 Without a validated value, or when the value cannot be bound into the
 destination type, `BindJSONBody` decodes the body with `encoding/json` exactly
 as before, so error responses are unchanged.
+
+### Form bodies
+
+`MarshalForm` and `BindForm` write and read `application/x-www-form-urlencoded`
+bodies. An array is written with indexed keys (`topic[0]=a&topic[1]=b`) and an
+object or a map with bracketed ones (`filter[role]=admin`), unless the
+property's encoding says otherwise.
+
+A time, a date, a UUID, or a type which implements `encoding.TextMarshaler` is
+a single value, whatever Go type it is made of: a `net.IP` is `ip=192.0.2.1`.
+Before v1.10.0 `MarshalForm` did not ask a type for its text, and wrote a
+`net.IP` as the array of bytes `ip[0]=192&ip[1]=0&ip[2]=2&ip[3]=1`. `BindForm`
+reads both, but a server on an older version of this package only reads the
+second. To keep sending that, set this once during program initialization (it
+is not safe to mutate concurrently with in-flight requests):
+
+```go
+func init() {
+    runtime.MarshalFormIgnoresTextMarshaler = true
+}
+```
+
+With it set, a self-marshaling struct is written as its exported fields, or
+not at all if it has none. Times, dates and UUIDs are single values either way,
+and so is anything under a property whose encoding declares a style.
+
+### Arrays in form bodies
+
+`BindForm` accepts the elements of an array by index (`topic[0]=a&topic[1]=b`),
+by repeating a key (`topic=a&topic=b`) or, where an encoding says so, in one
+delimited value (`topic=a,b`).
+
+Indexes have to run from `0` without a gap. `topic[0]=a&topic[2]=c` is an
+error, rather than an array with an empty element in the middle. An array is
+as long as its highest index says, so this keeps what a request can make the
+server allocate in proportion to what it sends.
