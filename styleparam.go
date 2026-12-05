@@ -233,7 +233,10 @@ func marshalKnownTypes(value interface{}) (string, bool) {
 		return dateVal.Format(types.DateFormat), true
 	}
 
-	if t.ConvertibleTo(reflect.TypeOf(types.UUID{})) {
+	// A byte slice passes ConvertibleTo for an array type whatever its
+	// length, and the conversion itself panics unless the lengths match, so
+	// only an array can be a UUID.
+	if t.Kind() == reflect.Array && t.ConvertibleTo(reflect.TypeOf(types.UUID{})) {
 		u := v.Convert(reflect.TypeOf(types.UUID{}))
 		uuidVal := u.Interface().(types.UUID)
 		return uuidVal.String(), true

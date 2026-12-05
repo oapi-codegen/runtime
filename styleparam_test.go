@@ -960,3 +960,29 @@ func TestStyleParamNestedArrayError(t *testing.T) {
 		assert.Equal(t, "request[currencies][0]=SEK&request[currencies][1]=EUR&request[id]=x", result)
 	})
 }
+
+// TestStyleParamByteSliceIsNotUUID covers runtime issue #202: a byte slice
+// nested in a styled parameter was taken for a UUID, which panicked unless it
+// held 16 bytes and wrote those as a UUID when it did. It has no styled
+// serialization, so it is an error like any other nested array.
+func TestStyleParamByteSliceIsNotUUID(t *testing.T) {
+	type object struct {
+		Data []byte `json:"data"`
+	}
+	for _, data := range [][]byte{[]byte("hi"), []byte("0123456789abcdef")} {
+		_, err := StyleParamWithLocation("form", false, "p", ParamLocationQuery, object{Data: data})
+		assert.ErrorContains(t, err, "unsupported type []uint8")
+
+		_, err = StyleParamWithLocation("form", true, "p", ParamLocationQuery, [][]byte{data})
+		assert.ErrorContains(t, err, "unsupported type []uint8")
+
+		_, err = StyleParamWithLocation("form", false, "p", ParamLocationQuery, map[string][]byte{"k": data})
+		assert.ErrorContains(t, err, "unsupported type []uint8")
+	}
+
+	// An array which is a UUID still is one.
+	id := types.UUID{0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8}
+	styled, err := StyleParamWithLocation("form", false, "p", ParamLocationQuery, []types.UUID{id})
+	require.NoError(t, err)
+	assert.Equal(t, "p=6ba7b810-9dad-11d1-80b4-00c04fd430c8", styled)
+}
