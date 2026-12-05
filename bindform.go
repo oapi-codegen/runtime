@@ -104,9 +104,24 @@ func bindEncodedFormField(field reflect.Value, form url.Values, files map[string
 	}
 	separator := formStyleSeparator(style)
 	plainSlice := fieldType.Kind() == reflect.Slice && !reflect.PointerTo(fieldType).Implements(reflect.TypeFor[encoding.TextUnmarshaler]())
+	if style == "" && plainSlice {
+		// An entry which sets neither style nor explode leaves the default in
+		// place, as it does in MarshalForm.
+		_, err := bindFormImpl(field, form, files, name)
+		return err
+	}
 	if separator != "" && plainSlice {
 		if !explode {
-			values = strings.Split(values[0], separator)
+			// A delimited array is a single value. A client which repeats the
+			// key anyway is still read in full, as it is without an encoding,
+			// and an empty value holds no elements.
+			var parts []string
+			for _, value := range values {
+				if value != "" {
+					parts = append(parts, strings.Split(value, separator)...)
+				}
+			}
+			values = parts
 		}
 		_, err := bindFormImpl(field, url.Values{name: values}, nil, name)
 		return err

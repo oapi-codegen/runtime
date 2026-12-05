@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"mime/multipart"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,52 +69,122 @@ func TestBindURLForm(t *testing.T) {
 	}
 }
 
+// TestBindFormEncodedArrays is the bind half of oapi-codegen issue #2676 for
+// arrays: under every encoding an array property can declare (the rows), every
+// way a client may write the array (the columns) binds to the same value.
 func TestBindFormEncodedArrays(t *testing.T) {
+	// Topics is named by its form tag, which is also the key of its encoding.
 	type body struct {
 		Topics []string `form:"topics" json:"renamedTopics"`
 		Counts *[]int   `json:"counts,omitempty"`
 	}
-	explode, delimited := true, false
-	tests := []struct {
+	yes, no := true, false
+	rows := []struct {
 		name     string
 		encoding RequestBodyEncoding
-		topics   []string
+		// delimiter separates the elements of an array which the encoding
+		// writes as a single value, and is empty for one which it does not.
+		delimiter string
 	}{
-		{"form defaults to exploded", RequestBodyEncoding{Style: "form"}, []string{"a+b", "7% off"}},
-		{"explode alone implies form", RequestBodyEncoding{Explode: &explode}, []string{"a,b", "c d"}},
-		{"form delimiter", RequestBodyEncoding{Style: "form", Explode: &delimited}, []string{"a b", "c"}},
-		{"space delimiter", RequestBodyEncoding{Style: "spaceDelimited"}, []string{"a+b", "c"}},
-		{"pipe delimiter", RequestBodyEncoding{Style: "pipeDelimited"}, []string{"a,b", "c"}},
-		{"pipe exploded", RequestBodyEncoding{Style: "pipeDelimited", Explode: &explode}, []string{"a|b", "c"}},
-		{"deepObject", RequestBodyEncoding{Style: "deepObject"}, []string{"a+b", "c"}},
+		{name: "no style", encoding: RequestBodyEncoding{}},
+		{name: "form", encoding: RequestBodyEncoding{Style: "form"}},
+		{name: "form/explode", encoding: RequestBodyEncoding{Style: "form", Explode: &yes}},
+		{name: "form/no explode", encoding: RequestBodyEncoding{Style: "form", Explode: &no}, delimiter: ","},
+		{name: "explode alone", encoding: RequestBodyEncoding{Explode: &yes}},
+		{name: "no explode alone", encoding: RequestBodyEncoding{Explode: &no}, delimiter: ","},
+		{name: "spaceDelimited", encoding: RequestBodyEncoding{Style: "spaceDelimited"}, delimiter: " "},
+		{name: "spaceDelimited/explode", encoding: RequestBodyEncoding{Style: "spaceDelimited", Explode: &yes}},
+		{name: "spaceDelimited/no explode", encoding: RequestBodyEncoding{Style: "spaceDelimited", Explode: &no}, delimiter: " "},
+		{name: "pipeDelimited", encoding: RequestBodyEncoding{Style: "pipeDelimited"}, delimiter: "|"},
+		{name: "pipeDelimited/explode", encoding: RequestBodyEncoding{Style: "pipeDelimited", Explode: &yes}},
+		{name: "pipeDelimited/no explode", encoding: RequestBodyEncoding{Style: "pipeDelimited", Explode: &no}, delimiter: "|"},
+		{name: "deepObject", encoding: RequestBodyEncoding{Style: "deepObject"}},
+		{name: "deepObject/explode", encoding: RequestBodyEncoding{Style: "deepObject", Explode: &yes}},
+		{name: "json", encoding: RequestBodyEncoding{ContentType: "application/json"}},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			want := body{Topics: tt.topics, Counts: &[]int{3, 0, -8}}
-			encodings := map[string]RequestBodyEncoding{"topics": tt.encoding, "counts": tt.encoding}
-			values, err := MarshalForm(want, encodings)
-			require.NoError(t, err)
-			parsed, err := url.ParseQuery(values.Encode())
+
+	// The elements hold characters which form encoding escapes, and none
+	// which a style delimits by.
+	want := body{Topics: []string{"a+b", "7%off", "x&y=z"}, Counts: &[]int{3, 0, -8}}
+	counts := []string{"3", "0", "-8"}
+
+	// MarshalForm's default, which is also what clients generated before
+	// encodings were honored send for every property.
+	indexed, err := MarshalForm(want, nil)
+	require.NoError(t, err)
+
+	// bind reads a body from values which have been over the wire.
+	bind := func(t *testing.T, values url.Values, encodings map[string]RequestBodyEncoding) (body, error) {
+		t.Helper()
+		parsed, err := url.ParseQuery(values.Encode())
+		require.NoError(t, err)
+		var got body
+		return got, BindForm(&got, parsed, nil, encodings)
+	}
+
+	for _, row := range rows {
+		encodings := map[string]RequestBodyEncoding{"topics": row.encoding, "counts": row.encoding}
+		t.Run(row.name, func(t *testing.T) {
+			declared, err := MarshalForm(want, encodings)
 			require.NoError(t, err)
 
-			var got body
-			require.NoError(t, BindForm(&got, parsed, nil, encodings))
-			assert.Equal(t, want, got)
+			columns := []struct {
+				name   string
+				values url.Values
+			}{
+				{"as declared", declared},
+				{"indexed keys", indexed},
+				{"bracketed keys", url.Values{"topics[]": want.Topics, "counts[]": counts}},
+			}
+			if row.encoding.ContentType == "" {
+				// A JSON value can't be spread over several keys. Every other
+				// encoding reads repeated keys, as BindForm does without one,
+				// even where the array should have been a single value.
+				columns = append(columns, struct {
+					name   string
+					values url.Values
+				}{"repeated keys", url.Values{"topics": want.Topics, "counts": counts}})
+			}
+			for _, column := range columns {
+				t.Run(column.name, func(t *testing.T) {
+					got, err := bind(t, column.values, encodings)
+					require.NoError(t, err)
+					assert.Equal(t, want, got)
+				})
+			}
+
+			// A delimited array can't hold its own delimiter inside an
+			// element: values arrive decoded, so the element is split. Every
+			// other serialization keeps its elements whole.
+			t.Run("delimiters inside elements", func(t *testing.T) {
+				sent := body{Topics: []string{"a,b", "c d", "e|f"}}
+				values, err := MarshalForm(sent, encodings)
+				require.NoError(t, err)
+				got, err := bind(t, values, encodings)
+				require.NoError(t, err)
+
+				expected := sent.Topics
+				if row.delimiter != "" {
+					expected = strings.Split(strings.Join(sent.Topics, row.delimiter), row.delimiter)
+				}
+				assert.Equal(t, expected, got.Topics)
+			})
+
+			// An empty array is written as an empty value when it is
+			// delimited, as [] in JSON and not at all otherwise. Each of
+			// those binds without an error, to an array with no elements.
+			t.Run("empty array", func(t *testing.T) {
+				values, err := MarshalForm(body{Topics: []string{}, Counts: &[]int{}}, encodings)
+				require.NoError(t, err)
+				got, err := bind(t, values, encodings)
+				require.NoError(t, err)
+				assert.Empty(t, got.Topics)
+				if got.Counts != nil {
+					assert.Empty(t, *got.Counts)
+				}
+			})
 		})
 	}
-
-	t.Run("indexed keys from existing clients", func(t *testing.T) {
-		want := body{Topics: []string{"news", "sports"}, Counts: &[]int{1, 2}}
-		legacy, err := MarshalForm(want, nil)
-		require.NoError(t, err)
-		encodings := map[string]RequestBodyEncoding{
-			"topics": {Style: "form", Explode: &delimited},
-			"counts": {Style: "pipeDelimited"},
-		}
-		var got body
-		require.NoError(t, BindForm(&got, legacy, nil, encodings))
-		assert.Equal(t, want, got)
-	})
 }
 
 func TestBindFormJSONEncodingTargetsField(t *testing.T) {
@@ -334,7 +405,8 @@ func TestMarshalForm(t *testing.T) {
 
 // TestMarshalFormEncoding covers oapi-codegen issue #2604: a property with an
 // encoding is serialized by its style and explode, rather than in the
-// bracketed default.
+// bracketed default. Each serialization is then read back by BindForm with
+// the same encodings, which is the other half, oapi-codegen issue #2676.
 func TestMarshalFormEncoding(t *testing.T) {
 	type object struct {
 		Role string `json:"role"`
@@ -357,6 +429,13 @@ func TestMarshalFormEncoding(t *testing.T) {
 		body      body
 		encodings map[string]RequestBodyEncoding
 		expected  url.Values
+		// bound is what BindForm reads back, where that is not the body
+		// which was sent: a delimited array splits an element which holds
+		// its delimiter.
+		bound *body
+		// unbound marks a serialization which BindForm does not read back
+		// yet. Styled objects are the rest of oapi-codegen issue #2676.
+		unbound bool
 	}{
 		{
 			name:     "no encoding keeps indexed keys",
@@ -392,12 +471,14 @@ func TestMarshalFormEncoding(t *testing.T) {
 			body:      topics,
 			encodings: map[string]RequestBodyEncoding{"topic": {Style: "form", Explode: &no}},
 			expected:  url.Values{"email": {"jane@example.com"}, "topic": {"news,a,b c"}},
+			bound:     &body{Email: "jane@example.com", Topic: []string{"news", "a", "b c"}},
 		},
 		{
 			name:      "spaceDelimited does not explode by default",
 			body:      topics,
 			encodings: map[string]RequestBodyEncoding{"topic": {Style: "spaceDelimited"}},
 			expected:  url.Values{"email": {"jane@example.com"}, "topic": {"news a,b c"}},
+			bound:     &body{Email: "jane@example.com", Topic: []string{"news", "a,b", "c"}},
 		},
 		{
 			name:      "pipeDelimited",
@@ -434,12 +515,14 @@ func TestMarshalFormEncoding(t *testing.T) {
 			body:      body{Object: &object{Role: "admin", Age: 3}, Map: map[string]string{"k": "v"}},
 			encodings: map[string]RequestBodyEncoding{"object": {Style: "form", Explode: &yes}, "map": {Style: "form"}},
 			expected:  url.Values{"role": {"admin"}, "age": {"3"}, "k": {"v"}},
+			unbound:   true,
 		},
 		{
 			name:      "object without explode",
 			body:      body{Object: &object{Role: "admin", Age: 3}, Map: map[string]string{"k": "v"}},
 			encodings: map[string]RequestBodyEncoding{"object": {Style: "form", Explode: &no}, "map": {Style: "form", Explode: &no}},
 			expected:  url.Values{"object": {"age,3,role,admin"}, "map": {"k,v"}},
+			unbound:   true,
 		},
 		{
 			name:      "json content type",
@@ -453,6 +536,19 @@ func TestMarshalFormEncoding(t *testing.T) {
 			marshaled, err := MarshalForm(tc.body, tc.encodings)
 			require.NoError(t, err)
 			assert.Equal(t, tc.expected, marshaled)
+
+			if tc.unbound {
+				return
+			}
+			parsed, err := url.ParseQuery(marshaled.Encode())
+			require.NoError(t, err)
+			want := tc.body
+			if tc.bound != nil {
+				want = *tc.bound
+			}
+			var got body
+			require.NoError(t, BindForm(&got, parsed, nil, tc.encodings))
+			assert.Equal(t, want, got)
 		})
 	}
 
