@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -2149,4 +2150,146 @@ func TestBindExplodedObjectSelfParsingFields(t *testing.T) {
 		require.NoError(t, BindRawQueryParameter("form", true, false, "filters", rawQuery, &dst))
 		check(t, dst)
 	})
+}
+
+// The properties of a styled object arrive as text, but they bind into the
+// types the schema gives them. The values below are the OpenAPI
+// specification's own style examples for the object {"R": 100, "G": 200,
+// "B": 150}: https://spec.openapis.org/oas/v3.1.1.html#style-examples
+func TestBindStyledObjectPropertyTypes(t *testing.T) {
+	type Color struct {
+		R int `json:"R"`
+		G int `json:"G"`
+		B int `json:"B"`
+	}
+	want := Color{R: 100, G: 200, B: 150}
+
+	pathTests := []struct {
+		style   string
+		explode bool
+		value   string
+	}{
+		{"simple", false, "R,100,G,200,B,150"},
+		{"simple", true, "R=100,G=200,B=150"},
+		{"label", false, ".R,100,G,200,B,150"},
+		{"label", true, ".R=100.G=200.B=150"},
+		{"matrix", false, ";color=R,100,G,200,B,150"},
+		{"matrix", true, ";R=100;G=200;B=150"},
+	}
+	for _, tt := range pathTests {
+		t.Run(fmt.Sprintf("%s/explode=%v", tt.style, tt.explode), func(t *testing.T) {
+			var dst Color
+			err := BindStyledParameterWithOptions(tt.style, "color", tt.value, &dst, BindStyledParameterOptions{
+				ParamLocation: ParamLocationPath,
+				Explode:       tt.explode,
+				Required:      true,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, want, dst)
+		})
+	}
+
+	t.Run("form/explode=false", func(t *testing.T) {
+		var dst Color
+		require.NoError(t, BindRawQueryParameter("form", false, true, "color", "color=R,100,G,200,B,150", &dst))
+		assert.Equal(t, want, dst)
+
+		var optional *Color
+		values := url.Values{"color": {"R,100,G,200,B,150"}}
+		require.NoError(t, BindQueryParameter("form", false, false, "color", values, &optional))
+		require.NotNil(t, optional)
+		assert.Equal(t, want, *optional)
+	})
+
+	t.Run("map", func(t *testing.T) {
+		var dst map[string]int
+		require.NoError(t, BindStyledParameterWithOptions("simple", "color", "R,100,G,200,B,150", &dst, BindStyledParameterOptions{
+			ParamLocation: ParamLocationPath,
+			Required:      true,
+		}))
+		assert.Equal(t, map[string]int{"R": 100, "G": 200, "B": 150}, dst)
+	})
+
+	t.Run("optional, boolean and number properties", func(t *testing.T) {
+		type Filter struct {
+			Limit  *int     `json:"limit,omitempty"`
+			Active bool     `json:"active"`
+			Ratio  float64  `json:"ratio"`
+			Name   *string  `json:"name,omitempty"`
+			Code   string   `json:"code"`
+			Max    *float32 `json:"max,omitempty"`
+		}
+		var dst Filter
+		require.NoError(t, BindStyledParameterWithOptions("simple", "filter", "limit=5,active=true,ratio=0.5,name=10,code=007", &dst, BindStyledParameterOptions{
+			ParamLocation: ParamLocationHeader,
+			Explode:       true,
+			Required:      true,
+		}))
+		require.NotNil(t, dst.Limit)
+		assert.Equal(t, 5, *dst.Limit)
+		assert.True(t, dst.Active)
+		assert.Equal(t, 0.5, dst.Ratio)
+		require.NotNil(t, dst.Name)
+		assert.Equal(t, "10", *dst.Name)
+		assert.Equal(t, "007", dst.Code)
+		assert.Nil(t, dst.Max)
+	})
+
+	t.Run("string properties holding JSON syntax", func(t *testing.T) {
+		type Note struct {
+			Text string `json:"text"`
+			Path string `json:"path"`
+		}
+		var dst Note
+		require.NoError(t, BindStyledParameterWithOptions("simple", "note", `text,say "hi",path,C:\tmp`, &dst, BindStyledParameterOptions{
+			ParamLocation: ParamLocationHeader,
+			Required:      true,
+		}))
+		assert.Equal(t, Note{Text: `say "hi"`, Path: `C:\tmp`}, dst)
+	})
+
+	t.Run("properties which unmarshal themselves or are tagged string", func(t *testing.T) {
+		type Settings struct {
+			Level  styledObjectLevel  `json:"level"`
+			Quoted styledObjectQuoted `json:"quoted"`
+			Count  int                `json:"count,string"`
+		}
+		var dst Settings
+		require.NoError(t, BindStyledParameterWithOptions("simple", "settings", "level,3,quoted,7,count,9", &dst, BindStyledParameterOptions{
+			ParamLocation: ParamLocationHeader,
+			Required:      true,
+		}))
+		assert.Equal(t, Settings{Level: 3, Quoted: 7, Count: 9}, dst)
+	})
+
+	t.Run("a property that is not a number is still an error", func(t *testing.T) {
+		var dst Color
+		err := BindStyledParameterWithOptions("simple", "color", "R,red,G,200,B,150", &dst, BindStyledParameterOptions{
+			ParamLocation: ParamLocationPath,
+			Required:      true,
+		})
+		assert.Error(t, err)
+	})
+}
+
+// styledObjectLevel is a number which parses itself from text.
+type styledObjectLevel int
+
+func (l *styledObjectLevel) UnmarshalText(text []byte) error {
+	n, err := strconv.Atoi(string(text))
+	*l = styledObjectLevel(n)
+	return err
+}
+
+// styledObjectQuoted is a number which unmarshals itself from a JSON string.
+type styledObjectQuoted int
+
+func (q *styledObjectQuoted) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	n, err := strconv.Atoi(s)
+	*q = styledObjectQuoted(n)
+	return err
 }
