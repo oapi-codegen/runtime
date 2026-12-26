@@ -2319,12 +2319,6 @@ func TestBindStyledObjectPropertyLookup(t *testing.T) {
 		for _, style := range []string{"simple", "label", "matrix"} {
 			for _, explode := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/explode=%v", style, explode), func(t *testing.T) {
-					want := want
-					if style == "label" && explode {
-						// An exploded label separates properties with '.',
-						// so it can't carry a decimal point.
-						want.Ratio = 2
-					}
 					styled, err := StyleParamWithLocation(style, explode, "filter", ParamLocationPath, want)
 					require.NoError(t, err)
 					var got Filter
@@ -2530,4 +2524,112 @@ func (a *styledObjectWithAdditional) UnmarshalJSON(b []byte) error {
 		}
 	}
 	return nil
+}
+
+// An exploded label separates its parts with '.', which is also an ordinary
+// character inside a value: a decimal point, a version, a host name. See
+// https://github.com/oapi-codegen/runtime/issues/214
+func TestBindExplodedLabelDots(t *testing.T) {
+	type Object struct {
+		Name    string  `json:"name"`
+		Ratio   float64 `json:"ratio"`
+		Version string  `json:"version"`
+	}
+	bind := func(value string, dst any, unescaped bool) error {
+		return BindStyledParameterWithOptions("label", "p", value, dst, BindStyledParameterOptions{
+			ParamLocation:    ParamLocationPath,
+			Explode:          true,
+			Required:         true,
+			ValueIsUnescaped: unescaped,
+		})
+	}
+
+	// A router which hands over the raw path keeps %2E apart from '.'.
+	t.Run("escaped value", func(t *testing.T) {
+		var floats []float64
+		require.NoError(t, bind(".1%2E5.2%2E5.3", &floats, false))
+		assert.Equal(t, []float64{1.5, 2.5, 3}, floats)
+
+		var strs []string
+		require.NoError(t, bind(".a%2eb.c%20d.e%2Cf.100%252E", &strs, false))
+		assert.Equal(t, []string{"a.b", "c d", "e,f", "100%2E"}, strs)
+
+		var obj Object
+		require.NoError(t, bind(".name=a%2Eb.ratio=0%2E25.version=1%2E2%2E3", &obj, false))
+		assert.Equal(t, Object{Name: "a.b", Ratio: 0.25, Version: "1.2.3"}, obj)
+
+		var dict map[string]string
+		require.NoError(t, bind(".host=example%2Ecom.port=80", &dict, false))
+		assert.Equal(t, map[string]string{"host": "example.com", "port": "80"}, dict)
+
+		// A whole property may be escaped, its '=' included.
+		obj = Object{}
+		require.NoError(t, bind(".name%3Dx.ratio%3D0%2E5", &obj, false))
+		assert.Equal(t, Object{Name: "x", Ratio: 0.5}, obj)
+
+		assert.ErrorContains(t, bind(".a.b%zz", &strs, false), "error unescaping path parameter")
+	})
+
+	// A client which follows RFC 6570 sends a '.' inside a value as it is.
+	// An object's properties can be told apart all the same, as each one
+	// starts with its name and a '='.
+	t.Run("object with bare dots", func(t *testing.T) {
+		for _, unescaped := range []bool{false, true} {
+			var obj Object
+			require.NoError(t, bind(".name=x.ratio=0.25.version=1.2.3", &obj, unescaped))
+			assert.Equal(t, Object{Name: "x", Ratio: 0.25, Version: "1.2.3"}, obj)
+
+			var dict map[string]string
+			require.NoError(t, bind(".host=example.com..port=80", &dict, unescaped))
+			assert.Equal(t, map[string]string{"host": "example.com.", "port": "80"}, dict)
+
+			// The first part has no property to belong to.
+			assert.ErrorContains(t, bind(".x.name=y", &obj, unescaped), "invalid exploded format")
+		}
+	})
+
+	// An array's elements can't be told apart once a bare '.' sits inside
+	// one, which is all that a router which unescapes the path leaves of a
+	// %2E.
+	t.Run("array with bare dots", func(t *testing.T) {
+		for _, unescaped := range []bool{false, true} {
+			var floats []float64
+			require.NoError(t, bind(".1.5.2.5", &floats, unescaped))
+			assert.Equal(t, []float64{1, 5, 2, 5}, floats)
+		}
+	})
+
+	// What StyleParamWithLocation writes, as each kind of router hands it to
+	// the generated server: the raw path, or the unescaped one.
+	t.Run("round trip", func(t *testing.T) {
+		routed := func(t *testing.T, value any) (raw, unescaped string) {
+			t.Helper()
+			styled, err := StyleParamWithLocation("label", true, "p", ParamLocationPath, value)
+			require.NoError(t, err)
+			u, err := url.Parse("https://example.com/things/" + styled)
+			require.NoError(t, err)
+			return strings.TrimPrefix(u.EscapedPath(), "/things/"), strings.TrimPrefix(u.Path, "/things/")
+		}
+
+		wantFloats := []float64{1.5, -0.25, 3}
+		raw, _ := routed(t, wantFloats)
+		var floats []float64
+		require.NoError(t, bind(raw, &floats, false))
+		assert.Equal(t, wantFloats, floats)
+
+		wantStrs := []string{"a.b", "..", "", "100%2E", "c d/e"}
+		raw, _ = routed(t, wantStrs)
+		var strs []string
+		require.NoError(t, bind(raw, &strs, false))
+		assert.Equal(t, wantStrs, strs)
+
+		wantObj := Object{Name: "a.b c", Ratio: 0.25, Version: "1.2.3"}
+		raw, unescaped := routed(t, wantObj)
+		var obj Object
+		require.NoError(t, bind(raw, &obj, false))
+		assert.Equal(t, wantObj, obj)
+		obj = Object{}
+		require.NoError(t, bind(unescaped, &obj, true))
+		assert.Equal(t, wantObj, obj)
+	})
 }

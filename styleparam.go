@@ -196,6 +196,7 @@ func styleSlice(style string, explode bool, paramName string, paramLocation Para
 	for i, v := range values {
 		part, err = primitiveToString(v)
 		part = escapeParameterString(part, paramLocation, allowReserved)
+		part = escapeExplodedLabelValue(part, style, explode, paramLocation)
 		parts[i] = part
 		if err != nil {
 			return "", fmt.Errorf("error formatting '%s': %w", paramName, err)
@@ -410,6 +411,7 @@ func processFieldDict(style string, explode bool, paramName string, paramLocatio
 			for _, k := range sortedKeys(fieldDict) {
 				for _, str := range fieldDict[k] {
 					v := escapeParameterString(str, paramLocation, allowReserved)
+					v = escapeExplodedLabelValue(v, style, explode, paramLocation)
 					parts = append(parts, k+"="+v)
 				}
 			}
@@ -607,6 +609,18 @@ func escapeParameterString(value string, paramLocation ParamLocation, allowReser
 	default:
 		return value
 	}
+}
+
+// escapeExplodedLabelValue percent-encodes each '.' in an already escaped
+// element or property value of an exploded label path parameter. The style
+// separates its parts with '.', which path escaping leaves alone as an
+// unreserved character, so "1.5" would otherwise arrive as two parts. See
+// https://github.com/oapi-codegen/runtime/issues/214
+func escapeExplodedLabelValue(escaped string, style string, explode bool, paramLocation ParamLocation) string {
+	if style != "label" || !explode || paramLocation != ParamLocationPath {
+		return escaped
+	}
+	return strings.ReplaceAll(escaped, ".", "%2E")
 }
 
 // escapeQueryAllowReserved percent-encodes a query parameter value while
