@@ -2293,3 +2293,241 @@ func (q *styledObjectQuoted) UnmarshalJSON(data []byte) error {
 	*q = styledObjectQuoted(n)
 	return err
 }
+
+// Edge cases of binding typed properties of a styled object: how a property
+// is found, which values count as numbers and booleans, and what stays a
+// string.
+func TestBindStyledObjectPropertyLookup(t *testing.T) {
+	bind := func(t *testing.T, value string, dst any) error {
+		t.Helper()
+		return BindStyledParameterWithOptions("simple", "p", value, dst, BindStyledParameterOptions{
+			ParamLocation: ParamLocationHeader,
+		})
+	}
+
+	// A client styles an object the way the server binds it.
+	t.Run("round trip", func(t *testing.T) {
+		type Filter struct {
+			Limit  int     `json:"limit"`
+			Offset *int64  `json:"offset,omitempty"`
+			Active bool    `json:"active"`
+			Ratio  float64 `json:"ratio"`
+			Name   string  `json:"name"`
+		}
+		offset := int64(-20)
+		want := Filter{Limit: 5, Offset: &offset, Active: true, Ratio: 0.25, Name: "42"}
+		for _, style := range []string{"simple", "label", "matrix"} {
+			for _, explode := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/explode=%v", style, explode), func(t *testing.T) {
+					want := want
+					if style == "label" && explode {
+						// An exploded label separates properties with '.',
+						// so it can't carry a decimal point.
+						want.Ratio = 2
+					}
+					styled, err := StyleParamWithLocation(style, explode, "filter", ParamLocationPath, want)
+					require.NoError(t, err)
+					var got Filter
+					require.NoError(t, BindStyledParameterWithOptions(style, "filter", styled, &got, BindStyledParameterOptions{
+						ParamLocation: ParamLocationPath,
+						Explode:       explode,
+						Required:      true,
+					}))
+					assert.Equal(t, want, got)
+				})
+			}
+		}
+	})
+
+	t.Run("property names match regardless of case", func(t *testing.T) {
+		type Color struct {
+			R int `json:"R"`
+			G int `json:"G"`
+			B int
+		}
+		var dst Color
+		require.NoError(t, bind(t, "r,100,g,200,b,150", &dst))
+		assert.Equal(t, Color{R: 100, G: 200, B: 150}, dst)
+	})
+
+	t.Run("properties without a destination are ignored", func(t *testing.T) {
+		type Obj struct {
+			N       int `json:"n"`
+			Skipped int `json:"-"`
+			hidden  int
+		}
+		var dst Obj
+		require.NoError(t, bind(t, `n,1,unknown,2,Skipped,3,hidden,4,-,5,say "hi",6`, &dst))
+		assert.Equal(t, Obj{N: 1}, dst)
+		assert.Zero(t, dst.hidden)
+	})
+
+	t.Run("number and boolean types", func(t *testing.T) {
+		type level int
+		type Obj struct {
+			Neg   int                `json:"neg"`
+			U     uint8              `json:"u"`
+			Exp   float64            `json:"exp"`
+			F32   float32            `json:"f32"`
+			Named level              `json:"named"`
+			Flag  *bool              `json:"flag"`
+			Level *styledObjectLevel `json:"level"`
+		}
+		var dst Obj
+		require.NoError(t, bind(t, "neg,-5,u,255,exp,1e2,f32,-0.5,named,3,flag,false,level,4", &dst))
+		require.NotNil(t, dst.Flag)
+		require.NotNil(t, dst.Level)
+		flag, lvl := false, styledObjectLevel(4)
+		assert.Equal(t, Obj{Neg: -5, U: 255, Exp: 100, F32: -0.5, Named: 3, Flag: &flag, Level: &lvl}, dst)
+	})
+
+	t.Run("text which does not fit the property is an error", func(t *testing.T) {
+		type Obj struct {
+			I  int   `json:"i"`
+			I8 int8  `json:"i8"`
+			U  uint  `json:"u"`
+			B  bool  `json:"b"`
+			PB *bool `json:"pb"`
+		}
+		for _, value := range []string{
+			"i,1.5", "i,", "i,null", "i,true", `i,"1"`, "i8,300", "u,-1", "b,yes", "b,", "pb,null", "b,100",
+		} {
+			var dst Obj
+			assert.Error(t, bind(t, value, &dst), value)
+		}
+	})
+
+	t.Run("maps", func(t *testing.T) {
+		const value = "a,100,b,true,c,x"
+
+		var strs map[string]string
+		require.NoError(t, bind(t, value, &strs))
+		assert.Equal(t, map[string]string{"a": "100", "b": "true", "c": "x"}, strs)
+
+		// With no type to go by, a property stays the text it arrived as.
+		var anys map[string]any
+		require.NoError(t, bind(t, value, &anys))
+		assert.Equal(t, map[string]any{"a": "100", "b": "true", "c": "x"}, anys)
+
+		var bools map[string]bool
+		require.NoError(t, bind(t, "a,true,b,false", &bools))
+		assert.Equal(t, map[string]bool{"a": true, "b": false}, bools)
+
+		var ptrs map[string]*float64
+		require.NoError(t, bind(t, "a,1.5", &ptrs))
+		require.NotNil(t, ptrs["a"])
+		assert.Equal(t, 1.5, *ptrs["a"])
+
+		var ints map[string]int
+		assert.Error(t, bind(t, value, &ints))
+	})
+
+	// The shape oapi-codegen generates for an object with additionalProperties:
+	// its UnmarshalJSON unmarshals each declared property on its own.
+	t.Run("object with generated UnmarshalJSON", func(t *testing.T) {
+		var dst styledObjectWithAdditional
+		require.NoError(t, bind(t, "count,3,name,7,extra,x", &dst))
+		require.NotNil(t, dst.Count)
+		require.NotNil(t, dst.Name)
+		assert.Equal(t, 3, *dst.Count)
+		assert.Equal(t, "7", *dst.Name)
+		assert.Equal(t, map[string]string{"extra": "x"}, dst.AdditionalProperties)
+
+		for _, value := range []string{"count,x", "count,1.5,name,7"} {
+			var dst styledObjectWithAdditional
+			assert.Error(t, bind(t, value, &dst), value)
+		}
+	})
+
+	// A hand-written UnmarshalJSON was only ever given strings, so it may
+	// read nothing else, whatever the types of the fields it fills in.
+	t.Run("object which unmarshals itself from strings", func(t *testing.T) {
+		var strict styledObjectFromStrings
+		require.NoError(t, bind(t, "r,100,g,200", &strict))
+		assert.Equal(t, styledObjectFromStrings{R: 100, G: 200}, strict)
+		assert.Error(t, bind(t, "r,100,g,green", &strict))
+
+		var lenient styledObjectIgnoringOthers
+		require.NoError(t, bind(t, "n,5", &lenient))
+		assert.Equal(t, styledObjectIgnoringOthers{N: 5}, lenient)
+	})
+}
+
+// styledObjectFromStrings has number fields which its UnmarshalJSON reads
+// from JSON strings, and it rejects a JSON number.
+type styledObjectFromStrings struct {
+	R int `json:"r"`
+	G int `json:"g"`
+}
+
+func (c *styledObjectFromStrings) UnmarshalJSON(data []byte) error {
+	var props map[string]string
+	if err := json.Unmarshal(data, &props); err != nil {
+		return err
+	}
+	var err error
+	if c.R, err = strconv.Atoi(props["r"]); err != nil {
+		return err
+	}
+	c.G, err = strconv.Atoi(props["g"])
+	return err
+}
+
+// styledObjectIgnoringOthers has a number field which its UnmarshalJSON reads
+// from a JSON string, and it skips a JSON number without an error.
+type styledObjectIgnoringOthers struct {
+	N int `json:"n"`
+}
+
+func (o *styledObjectIgnoringOthers) UnmarshalJSON(data []byte) error {
+	var props map[string]any
+	if err := json.Unmarshal(data, &props); err != nil {
+		return err
+	}
+	if s, ok := props["n"].(string); ok {
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return err
+		}
+		o.N = n
+	}
+	return nil
+}
+
+// styledObjectWithAdditional mirrors the code generated for an object schema
+// with typed additionalProperties.
+type styledObjectWithAdditional struct {
+	Count                *int              `json:"count,omitempty"`
+	Name                 *string           `json:"name,omitempty"`
+	AdditionalProperties map[string]string `json:"-"`
+}
+
+func (a *styledObjectWithAdditional) UnmarshalJSON(b []byte) error {
+	object := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(b, &object); err != nil {
+		return err
+	}
+	if raw, found := object["count"]; found {
+		if err := json.Unmarshal(raw, &a.Count); err != nil {
+			return fmt.Errorf("error reading 'count': %w", err)
+		}
+		delete(object, "count")
+	}
+	if raw, found := object["name"]; found {
+		if err := json.Unmarshal(raw, &a.Name); err != nil {
+			return fmt.Errorf("error reading 'name': %w", err)
+		}
+		delete(object, "name")
+	}
+	if len(object) != 0 {
+		a.AdditionalProperties = make(map[string]string)
+		for fieldName, fieldBuf := range object {
+			var fieldVal string
+			if err := json.Unmarshal(fieldBuf, &fieldVal); err != nil {
+				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
+			}
+			a.AdditionalProperties[fieldName] = fieldVal
+		}
+	}
+	return nil
+}

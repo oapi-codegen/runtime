@@ -363,28 +363,41 @@ func bindSplitPartsToDestinationStruct(paramName string, parts []string, explode
 	for destType.Kind() == reflect.Pointer {
 		destType = destType.Elem()
 	}
-	var fields []string
+	var keys, values []string
 	if explode {
-		fields = make([]string, len(parts))
+		keys = make([]string, len(parts))
+		values = make([]string, len(parts))
 		for i, property := range parts {
 			propertyParts := strings.Split(property, "=")
 			if len(propertyParts) != 2 {
 				return fmt.Errorf("parameter '%s' has invalid exploded format", paramName)
 			}
-			fields[i] = jsonObjectMember(destType, propertyParts[0], propertyParts[1])
+			keys[i], values[i] = propertyParts[0], propertyParts[1]
 		}
 	} else {
 		if len(parts)%2 != 0 {
 			return fmt.Errorf("parameter '%s' has invalid format, property/values need to be pairs", paramName)
 		}
-		fields = make([]string, len(parts)/2)
+		keys = make([]string, len(parts)/2)
+		values = make([]string, len(parts)/2)
 		for i := 0; i < len(parts); i += 2 {
-			key := parts[i]
-			value := parts[i+1]
-			fields[i/2] = jsonObjectMember(destType, key, value)
+			keys[i/2], values[i/2] = parts[i], parts[i+1]
 		}
 	}
-	jsonParam := "{" + strings.Join(fields, ",") + "}"
+	jsonParam := jsonObject(destType, keys, values)
+
+	// A destination which unmarshals itself reads its properties however it
+	// likes, whatever the types of its fields, and it was only ever given
+	// strings. It still gets strings first, and typed properties only when
+	// it rejects those, as the UnmarshalJSON generated for an object with
+	// additionalProperties does when a property is a number.
+	if reflect.PointerTo(destType).Implements(reflect.TypeFor[json.Unmarshaler]()) {
+		asStrings := jsonObject(nil, keys, values)
+		if asStrings != jsonParam && JSONUnmarshal([]byte(asStrings), dest) == nil {
+			return nil
+		}
+	}
+
 	err := JSONUnmarshal([]byte(jsonParam), dest)
 	if err != nil {
 		return fmt.Errorf("error binding parameter %s fields: %w", paramName, err)
@@ -392,12 +405,24 @@ func bindSplitPartsToDestinationStruct(paramName string, parts []string, explode
 	return nil
 }
 
+// jsonObject writes the properties of a styled object as a JSON object, for
+// unmarshaling into an object of type t. With a nil t, every value is written
+// as a JSON string.
+func jsonObject(t reflect.Type, keys, values []string) string {
+	fields := make([]string, len(keys))
+	for i, key := range keys {
+		fields[i] = jsonObjectMember(t, key, values[i])
+	}
+	return "{" + strings.Join(fields, ",") + "}"
+}
+
 // jsonObjectMember writes one property of a styled object as a JSON object
 // member, for unmarshaling into an object of type t. The property's value
 // arrives as text. When the property binds into a number or a boolean and the
 // text is one, it is written as that JSON literal, so that "R,100" binds into
 // struct{ R int }. Anything else, including a property whose type unmarshals
-// itself or which is tagged ",string", is written as an escaped JSON string.
+// itself or which is tagged ",string", and every property when t is nil, is
+// written as an escaped JSON string.
 func jsonObjectMember(t reflect.Type, key, value string) string {
 	// Marshaling a string can't fail.
 	k, _ := json.Marshal(key)
@@ -434,6 +459,9 @@ func jsonObjectMember(t reflect.Type, key, value string) string {
 // encoding/json, it prefers a field whose name matches exactly over one which
 // matches regardless of case.
 func objectPropertyType(t reflect.Type, key string) reflect.Type {
+	if t == nil {
+		return nil
+	}
 	switch t.Kind() {
 	case reflect.Map:
 		return t.Elem()
