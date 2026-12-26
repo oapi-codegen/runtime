@@ -14,7 +14,9 @@
 package runtime
 
 import (
+	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -918,7 +920,8 @@ func TestStyleParamNestedStructError(t *testing.T) {
 // TestStyleParamNestedArrayError covers oapi-codegen issue #2109: like
 // nested objects, an array inside a styled object (or inside another array)
 // has no defined wire format, so it must fail with an error that points at
-// the alternatives instead of a bare "unsupported type".
+// the alternatives instead of a bare "unsupported type". The exception is an
+// exploded form object in a query, see TestStyleParamExplodedObjectArrays.
 func TestStyleParamNestedArrayError(t *testing.T) {
 	type Currency string
 	type Request struct {
@@ -931,6 +934,9 @@ func TestStyleParamNestedArrayError(t *testing.T) {
 	t.Run("struct field", func(t *testing.T) {
 		for _, style := range []string{"form", "simple", "label", "matrix"} {
 			for _, explode := range []bool{true, false} {
+				if style == "form" && explode {
+					continue
+				}
 				_, err := StyleParamWithLocation(style, explode, "request", ParamLocationQuery, Request{})
 				require.Error(t, err, "style %s explode %v", style, explode)
 				assert.Contains(t, err.Error(), want)
@@ -939,8 +945,13 @@ func TestStyleParamNestedArrayError(t *testing.T) {
 		}
 	})
 
+	t.Run("exploded form outside a query", func(t *testing.T) {
+		_, err := StyleParamWithLocation("form", true, "request", ParamLocationCookie, Request{})
+		assert.ErrorContains(t, err, want)
+	})
+
 	t.Run("map value", func(t *testing.T) {
-		_, err := StyleParamWithLocation("form", true, "request", ParamLocationQuery,
+		_, err := StyleParamWithLocation("form", false, "request", ParamLocationQuery,
 			map[string][]Currency{"currencies": {"SEK"}})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), want)
@@ -958,6 +969,92 @@ func TestStyleParamNestedArrayError(t *testing.T) {
 			Request{ID: "x", Currencies: []Currency{"SEK", "EUR"}})
 		require.NoError(t, err)
 		assert.Equal(t, "request[currencies][0]=SEK&request[currencies][1]=EUR&request[id]=x", result)
+	})
+}
+
+type stringerSlice []string
+
+func (s stringerSlice) String() string { return strings.Join(s, "|") }
+
+type explodedArraysWithMarshaler struct {
+	Tags []string
+}
+
+func (e explodedArraysWithMarshaler) MarshalJSON() ([]byte, error) {
+	return json.Marshal(map[string]interface{}{"tags": e.Tags, "limit": 5})
+}
+
+// TestStyleParamExplodedObjectArrays covers the client side of oapi-codegen
+// issue #476: an array property of an exploded form object repeats its name
+// once per element, which is the form the server side binds.
+func TestStyleParamExplodedObjectArrays(t *testing.T) {
+	type Currency string
+	type QueryFilters struct {
+		Limit   *int           `json:"limit,omitempty"`
+		OrderBy *[]string      `json:"orderBy,omitempty"`
+		Codes   []Currency     `json:"codes"`
+		Days    *[]types.Date  `json:"days,omitempty"`
+		IDs     *[]types.UUID  `json:"ids,omitempty"`
+		Joined  *stringerSlice `json:"joined,omitempty"`
+		Nested  *[][]string    `json:"nested,omitempty"`
+		Null    *[]*string     `json:"null,omitempty"`
+		Data    *[]byte        `json:"data,omitempty"`
+	}
+	limit := 5
+	str := "a"
+	style := func(value interface{}) (string, error) {
+		return StyleParamWithLocation("form", true, "queryFilters", ParamLocationQuery, value)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		value    interface{}
+		expected string
+	}{
+		{"several elements keep their order", QueryFilters{Limit: &limit, OrderBy: &[]string{"foo", "bar"}}, "limit=5&orderBy=foo&orderBy=bar"},
+		{"one element", QueryFilters{OrderBy: &[]string{"foo"}}, "orderBy=foo"},
+		{"empty arrays are omitted", QueryFilters{Limit: &limit, OrderBy: &[]string{}, Codes: []Currency{}}, "limit=5"},
+		{"nothing set", QueryFilters{}, ""},
+		{"required array of a named type", QueryFilters{Codes: []Currency{"SEK", "EUR"}}, "codes=SEK&codes=EUR"},
+		{"elements are escaped", QueryFilters{OrderBy: &[]string{"createdAt asc", "a,b", "c&d=e"}}, "orderBy=createdAt%20asc&orderBy=a%2Cb&orderBy=c%26d%3De"},
+		{"dates", QueryFilters{Days: &[]types.Date{{Time: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)}}}, "days=2026-01-02"},
+		{"UUIDs", QueryFilters{IDs: &[]types.UUID{{}}}, "ids=00000000-0000-0000-0000-000000000000"},
+		{"a Stringer is a single value", QueryFilters{Joined: &stringerSlice{"a", "b"}}, "joined=a%7Cb"},
+		{"nullable elements which are set", QueryFilters{Null: &[]*string{&str}}, "null=a"},
+		{"map", map[string][]Currency{"codes": {"SEK", "EUR"}}, "codes=SEK&codes=EUR"},
+		{"json.Marshaler", explodedArraysWithMarshaler{Tags: []string{"a", "b"}}, "limit=5&tags=a&tags=b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := style(tc.value)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, result)
+		})
+	}
+
+	t.Run("round trip", func(t *testing.T) {
+		in := QueryFilters{
+			Limit:   &limit,
+			OrderBy: &[]string{"createdAt asc", "a,b", "c&d=e", ""},
+			Codes:   []Currency{"SEK"},
+			Days:    &[]types.Date{{Time: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)}},
+		}
+		query, err := style(in)
+		require.NoError(t, err)
+
+		var out QueryFilters
+		require.NoError(t, BindRawQueryParameter("form", true, true, "queryFilters", query, &out))
+		assert.Equal(t, in, out)
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		_, err := style(QueryFilters{Nested: &[][]string{{"a"}}})
+		assert.ErrorContains(t, err, "cannot serialize nested array of type []string")
+		_, err = style(QueryFilters{Null: &[]*string{&str, nil}})
+		assert.ErrorContains(t, err, "cannot serialize null at index 1")
+		_, err = style(map[string]interface{}{"a": []interface{}{nil}})
+		assert.ErrorContains(t, err, "cannot serialize null at index 0")
+		_, err = style(QueryFilters{Data: &[]byte{1}})
+		assert.ErrorContains(t, err, "unsupported type")
 	})
 }
 

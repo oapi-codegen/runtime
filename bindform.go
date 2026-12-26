@@ -760,7 +760,7 @@ func marshalFormStyled(v reflect.Value, result url.Values, name string, enc Requ
 		return nil
 	}
 
-	var fieldDict map[string]string
+	var fieldDict map[string][]string
 	switch v.Kind() {
 	case reflect.Slice:
 		parts := make([]string, v.Len())
@@ -791,9 +791,9 @@ func marshalFormStyled(v reflect.Value, result url.Values, name string, enc Requ
 			}
 			return marshalFormStyled(reflect.ValueOf(&decoded).Elem(), result, name, enc)
 		}
-		fieldDict, err = structFieldDict(name, value)
+		fieldDict, err = structFieldDict(name, value, false)
 	case reflect.Map:
-		fieldDict, err = mapFieldDict(name, value)
+		fieldDict, err = mapFieldDict(name, value, false)
 	default:
 		str, err := primitiveToString(value)
 		if err != nil {
@@ -810,13 +810,13 @@ func marshalFormStyled(v reflect.Value, result url.Values, name string, enc Requ
 	keys := sortedKeys(fieldDict)
 	if explode {
 		for _, k := range keys {
-			result[k] = append(result[k], fieldDict[k])
+			result[k] = append(result[k], fieldDict[k]...)
 		}
 		return nil
 	}
 	parts := make([]string, 0, 2*len(keys))
 	for _, k := range keys {
-		parts = append(parts, k, fieldDict[k])
+		parts = append(parts, k, fieldDict[k][0])
 	}
 	result[name] = append(result[name], strings.Join(parts, separator))
 	return nil

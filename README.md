@@ -204,6 +204,17 @@ correct, media-type-defined behavior.
   but `spaceDelimited` is defined to use literal `%20`-equivalent space
   (the value bytes themselves are then encoded normally).
 
+#### Arrays inside styled objects
+
+- **Only exploded `form` query parameters support them.** OpenAPI leaves
+  arrays nested in styled objects undefined. An exploded `form` object writes
+  each property as a query parameter of its own, so this package writes and
+  reads an array property as a top-level exploded array: `{limit: 5, orderBy:
+  ["a", "b"]}` is `limit=5&orderBy=a&orderBy=b`. Every other style except
+  `deepObject`, which indexes the elements, returns an error.
+- **An empty array can not be told from an absent one**, since neither writes
+  anything. A null element is an error.
+
 #### Type-conversion edge cases
 
 - **`null`** in a struct field marshals to the literal string `"null"` in
