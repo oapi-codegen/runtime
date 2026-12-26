@@ -1083,3 +1083,45 @@ func TestStyleParamByteSliceIsNotUUID(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "p=6ba7b810-9dad-11d1-80b4-00c04fd430c8", styled)
 }
+
+// An exploded label separates its parts with '.', so a '.' inside a value is
+// sent as %2E. See https://github.com/oapi-codegen/runtime/issues/214
+func TestStyleExplodedLabelDots(t *testing.T) {
+	type Object struct {
+		Name  string  `json:"name"`
+		Ratio float64 `json:"ratio"`
+	}
+	object := Object{Name: "a.b", Ratio: 0.25}
+
+	tests := []struct {
+		name     string
+		style    string
+		explode  bool
+		location ParamLocation
+		value    any
+		want     string
+	}{
+		{"float array", "label", true, ParamLocationPath, []float64{1.5, 2.5}, ".1%2E5.2%2E5"},
+		{"string array", "label", true, ParamLocationPath, []string{"a.b", "c", "100%2E"}, ".a%2Eb.c.100%252E"},
+		{"object", "label", true, ParamLocationPath, object, ".name=a%2Eb.ratio=0%2E25"},
+		{"map", "label", true, ParamLocationPath, map[string]any{"host": "example.com", "ratio": 0.5}, ".host=example%2Ecom.ratio=0%2E5"},
+		{"array without dots", "label", true, ParamLocationPath, []int{3, 4, 5}, ".3.4.5"},
+
+		// Nothing splits these on '.', so they are written as before.
+		{"primitive", "label", true, ParamLocationPath, 0.25, ".0.25"},
+		{"array, not exploded", "label", false, ParamLocationPath, []float64{1.5, 2.5}, ".1.5,2.5"},
+		{"object, not exploded", "label", false, ParamLocationPath, object, ".name,a.b,ratio,0.25"},
+		{"simple array", "simple", true, ParamLocationPath, []float64{1.5, 2.5}, "1.5,2.5"},
+		{"matrix array", "matrix", true, ParamLocationPath, []float64{1.5, 2.5}, ";p=1.5;p=2.5"},
+
+		// Only a path is escaped at all for a label.
+		{"location undefined", "label", true, ParamLocationUndefined, []float64{1.5, 2.5}, ".1.5.2.5"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := StyleParamWithLocation(tt.style, tt.explode, "p", tt.location, tt.value)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
