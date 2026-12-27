@@ -281,6 +281,15 @@ func assignPathValues(dst interface{}, pathValues fieldOrValue) error {
 		iv.Set(dstMap)
 		return nil
 	case reflect.Slice:
+		// unmarshalDeepObject indexes the values of a repeated key, but a key
+		// given only once (p[vals]=a) arrives as a plain value, which is an
+		// array of one element. "null" is what MarshalDeepObject writes for a
+		// nil slice, so like an empty value it is not an element.
+		if len(pathValues.fields) == 0 && pathValues.value != "" && pathValues.value != "null" && !isByteSlice(it) {
+			pathValues = fieldOrValue{
+				fields: map[string]fieldOrValue{"0": pathValues},
+			}
+		}
 		sliceLength := len(pathValues.fields)
 		dstSlice := reflect.MakeSlice(it, sliceLength, sliceLength)
 		err := assignSlice(dstSlice, pathValues)

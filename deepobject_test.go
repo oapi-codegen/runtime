@@ -243,6 +243,44 @@ func TestDeepObject_NonIndexedArray(t *testing.T) {
 		assert.Equal(t, "eq", dst.Op)
 		assert.Equal(t, []string{"a", "b"}, dst.Vals)
 	})
+
+	t.Run("key given once is an array of one element", func(t *testing.T) {
+		params := url.Values{}
+		params.Set("p[names]", "a")
+		params.Set("p[ids]", "1")
+		params.Set("p[tags]", "b")
+
+		type Filter struct {
+			Names []string  `json:"names"`
+			IDs   []int     `json:"ids"`
+			Tags  *[]string `json:"tags"`
+		}
+
+		var dst Filter
+		err := UnmarshalDeepObject(&dst, "p", params)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"a"}, dst.Names)
+		assert.Equal(t, []int{1}, dst.IDs)
+		require.NotNil(t, dst.Tags)
+		assert.Equal(t, []string{"b"}, *dst.Tags)
+	})
+
+	t.Run("null and empty values are not elements", func(t *testing.T) {
+		params := url.Values{}
+		params.Set("p[names]", "null")
+		params.Set("p[ids]", "")
+
+		type Filter struct {
+			Names []string `json:"names"`
+			IDs   []int    `json:"ids"`
+		}
+
+		var dst Filter
+		err := UnmarshalDeepObject(&dst, "p", params)
+		require.NoError(t, err)
+		assert.Empty(t, dst.Names)
+		assert.Empty(t, dst.IDs)
+	})
 }
 
 // assertDeepObjectWireSafe asserts the marshaled deepObject output is safe to
