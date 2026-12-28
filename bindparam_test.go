@@ -2633,3 +2633,23 @@ func TestBindExplodedLabelDots(t *testing.T) {
 		assert.Equal(t, wantObj, obj)
 	})
 }
+
+func TestBindStyledParameterTextUnmarshalerPrefix(t *testing.T) {
+	want := types.UUID{1}
+
+	for _, style := range []string{"simple", "label", "matrix"} {
+		for _, explode := range []bool{false, true} {
+			styled, err := StyleParamWithLocation(style, explode, "id", ParamLocationPath, want)
+			require.NoError(t, err)
+
+			var got types.UUID
+			err = BindStyledParameterWithOptions(style, "id", styled, &got, BindStyledParameterOptions{
+				ParamLocation: ParamLocationPath,
+				Explode:       explode,
+				Required:      true,
+			})
+			require.NoError(t, err, "%s explode=%t %q", style, explode, styled)
+			assert.Equal(t, want, got)
+		}
+	}
+}
