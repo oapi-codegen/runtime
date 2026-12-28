@@ -2633,3 +2633,25 @@ func TestBindExplodedLabelDots(t *testing.T) {
 		assert.Equal(t, wantObj, obj)
 	})
 }
+
+func TestBindRawQueryParameterUnexplodedScalarStruct(t *testing.T) {
+	want := time.Date(2020, 1, 2, 0, 0, 0, 0, time.UTC)
+
+	var date types.Date
+	require.NoError(t, BindRawQueryParameter("form", false, true, "d", "d=2020-01-02", &date))
+	assert.Equal(t, want, date.Time)
+
+	var optionalDate *types.Date
+	require.NoError(t, BindRawQueryParameter("form", false, false, "d", "d=2020-01-02", &optionalDate))
+	require.NotNil(t, optionalDate)
+	assert.Equal(t, want, optionalDate.Time)
+
+	var timestamp time.Time
+	require.NoError(t, BindRawQueryParameter("form", false, true, "t", "t=2020-01-02T00%3A00%3A00Z", &timestamp))
+	assert.True(t, want.Equal(timestamp))
+
+	type namedTime time.Time
+	var named namedTime
+	require.NoError(t, BindRawQueryParameter("form", false, true, "t", "t=2020-01-02T00:00:00Z", &named))
+	assert.True(t, want.Equal(time.Time(named)))
+}
