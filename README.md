@@ -186,6 +186,22 @@ correct, media-type-defined behavior.
   package extends it to maps and arrays for convenience (arrays are
   numerically indexed: `p[0]`, `p[1]`, …), but other tooling may not
   accept that wire form.
+- **An array property is written with indices and read in two forms.**
+  OpenAPI does not define how an array inside a `deepObject` is written,
+  and tools disagree. `MarshalDeepObject` writes one indexed key per
+  element, `p[vals][0]=a&p[vals][1]=b`. `UnmarshalDeepObject` reads that
+  form, and also the repeated key that Swagger UI sends,
+  `p[vals]=a&p[vals]=b`. A key given once, `p[vals]=a`, is an array of one
+  element. The form with empty brackets, `p[vals][]=a`, is not read and
+  returns an error.
+- **A key given once with the value `null`, or with no value, is an array
+  with no elements.** `MarshalDeepObject` writes `p[vals]=null` for a nil
+  slice in a field without `omitempty`, and `UnmarshalDeepObject` has to
+  keep reading that as "no elements". An array whose only element is the
+  string `null` or the empty string therefore cannot be sent as a single
+  repeated key. It binds as text when it is indexed (`p[vals][0]=null`,
+  which is what `MarshalDeepObject` writes for it) or is one of several
+  values (`p[vals]=null&p[vals]=a`).
 - **`deepObject` requires `explode: true`.** Non-exploded `deepObject` has
   no well-defined wire format; an error is returned.
 

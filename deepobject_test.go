@@ -281,6 +281,116 @@ func TestDeepObject_NonIndexedArray(t *testing.T) {
 		assert.Empty(t, dst.Names)
 		assert.Empty(t, dst.IDs)
 	})
+
+	// Released versions write a nil slice in a field without omitempty as
+	// p[vals]=null (https://github.com/oapi-codegen/runtime/issues/226), so
+	// that has to keep reading as an array with no elements. The literal form
+	// is covered above; this is the round trip.
+	t.Run("nil slice written by MarshalDeepObject reads as no elements", func(t *testing.T) {
+		type Filter struct {
+			Op   string   `json:"op"`
+			Vals []string `json:"vals"`
+		}
+
+		wire, err := MarshalDeepObject(Filter{Op: "eq"}, "p")
+		require.NoError(t, err)
+
+		params, err := url.ParseQuery(wire)
+		require.NoError(t, err)
+
+		var dst Filter
+		err = UnmarshalDeepObject(&dst, "p", params)
+		require.NoError(t, err)
+		assert.Equal(t, "eq", dst.Op)
+		assert.Empty(t, dst.Vals)
+	})
+
+	// Only a key given once is read this way. With indices, which is what
+	// MarshalDeepObject writes, and as one of several values, "null" and the
+	// empty string are ordinary elements. The README describes this limit.
+	t.Run("null and empty values are elements in the other forms", func(t *testing.T) {
+		type Filter struct {
+			Vals []string `json:"vals"`
+		}
+
+		for _, vals := range [][]string{{"null"}, {""}, {"null", ""}} {
+			wire, err := MarshalDeepObject(Filter{Vals: vals}, "p")
+			require.NoError(t, err)
+
+			params, err := url.ParseQuery(wire)
+			require.NoError(t, err)
+
+			var dst Filter
+			err = UnmarshalDeepObject(&dst, "p", params)
+			require.NoError(t, err, wire)
+			assert.Equal(t, vals, dst.Vals, wire)
+		}
+
+		for query, want := range map[string][]string{
+			"p[vals]=null&p[vals]=null": {"null", "null"},
+			"p[vals]=null&p[vals]=a":    {"null", "a"},
+			"p[vals]=&p[vals]=":         {"", ""},
+		} {
+			params, err := url.ParseQuery(query)
+			require.NoError(t, err)
+
+			var dst Filter
+			err = UnmarshalDeepObject(&dst, "p", params)
+			require.NoError(t, err, query)
+			assert.Equal(t, want, dst.Vals, query)
+		}
+	})
+
+	t.Run("single value that does not fit the element type is an error", func(t *testing.T) {
+		params := url.Values{}
+		params.Set("p[ids]", "abc")
+
+		type Filter struct {
+			IDs []int `json:"ids"`
+		}
+
+		var dst Filter
+		err := UnmarshalDeepObject(&dst, "p", params)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "expected a valid int")
+	})
+
+	t.Run("single value for an array inside an array", func(t *testing.T) {
+		type Grid struct {
+			Rows [][]string `json:"rows"`
+		}
+
+		for query, want := range map[string][][]string{
+			"p[rows][0]=a":                           {{"a"}},
+			"p[rows][0]=a&p[rows][1]=b&p[rows][1]=c": {{"a"}, {"b", "c"}},
+		} {
+			params, err := url.ParseQuery(query)
+			require.NoError(t, err)
+
+			var dst Grid
+			err = UnmarshalDeepObject(&dst, "p", params)
+			require.NoError(t, err, query)
+			assert.Equal(t, want, dst.Rows, query)
+		}
+	})
+
+	// A []byte is a string in the API (format: byte), not an array, so a
+	// single value must not become an array of one uint8. Its base64 text is
+	// not decoded yet either:
+	// https://github.com/oapi-codegen/runtime/issues/225
+	t.Run("byte slice is not an array of one element", func(t *testing.T) {
+		params := url.Values{}
+		params.Set("p[data]", "YWJj")
+
+		type Blob struct {
+			Data []byte `json:"data"`
+		}
+
+		var dst Blob
+		err := UnmarshalDeepObject(&dst, "p", params)
+		require.NoError(t, err)
+		assert.Empty(t, dst.Data)
+	})
 }
 
 // assertDeepObjectWireSafe asserts the marshaled deepObject output is safe to
