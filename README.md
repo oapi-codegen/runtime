@@ -169,6 +169,52 @@ correct, media-type-defined behavior.
   option per the OpenAPI 3.x spec, and only applies to *values*, not
   parameter names or map keys.
 
+##### Path parameters declared with `content`
+
+A path parameter can be declared with `content` in place of `schema` and
+`style`, for instance as `application/json`. The client then serializes the
+value itself, and writes the result into the path. OpenAPI 3.0 does not say
+how, so servers differ in what they expect, and this package leaves the choice
+to you.
+
+Generated clients pass such a value through `EscapePathContent`, which uses
+the package-level `DefaultPathContentEncoder`. Two encoders ship out of the
+box:
+
+- `RawPathContentEncoder` — the default; writes the value as it is, which is
+  what generated clients have always done. Go encodes a space or a `"` in it
+  as it does in any URL, but a `/`, `?`, `#` or `%` in the value is read as
+  part of the URL, so such a value does not arrive as it was sent, or makes
+  the request fail.
+- `PercentPathContentEncoder` — percent-encodes the value as one path segment
+  (`url.PathEscape`), so that any value arrives intact. OpenAPI 3.1 and later
+  require a `/`, `?` or `#` in the value to be escaped.
+
+To percent-encode, set the default once during program initialization (it is
+not safe to mutate concurrently with in-flight requests):
+
+```go
+func init() {
+    runtime.DefaultPathContentEncoder = runtime.PercentPathContentEncoder{}
+}
+```
+
+> [!WARNING]
+> The server has to percent-decode the path segment before it decodes the
+> value. A `,` is sent as `%2C`, so the JSON of any object with two properties
+> is different on the wire, and a server which reads the segment as it is
+> answers with an error, or reads another value. Check what your server does
+> before you change the encoder.
+
+You may also supply your own `PathContentEncoder` implementation (a single
+`EscapePathContent` method).
+
+The encoder applies to a value the client serializes, which is one of a JSON
+media type. A `content` path parameter of any other media type is a string
+that you give the client, and it goes into the path as given. Path parameters
+with a `schema` are not affected either: `StyleParamWithOptions` always
+percent-encodes those.
+
 #### `deepObject`
 
 - **Bracket notation is structural, not data.** `MarshalDeepObject`

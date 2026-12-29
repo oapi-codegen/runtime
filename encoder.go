@@ -77,3 +77,65 @@ func (RFC3986QueryEncoder) EscapeQueryValue(value string, allowReserved bool) st
 // initialization; like http.DefaultClient, it is not safe to mutate
 // concurrently with in-flight requests.
 var DefaultQueryEncoder QueryEncoder = RFC3986QueryEncoder{}
+
+// PathContentEncoder escapes the value of a path parameter which is declared
+// with `content` instead of `schema`, after the client has serialized it and
+// before it becomes a segment of the URL path. For a JSON media type the value
+// is the JSON text.
+//
+// OpenAPI 3.0 does not say how such a value is written into a path, so what a
+// server expects differs from one API to the next, and the choice is left to
+// the application. Use one of the built-ins (RawPathContentEncoder,
+// PercentPathContentEncoder) or provide an implementation of your own.
+//
+// It does not govern path parameters declared with a `schema` and a `style`:
+// StyleParamWithOptions always percent-encodes those.
+type PathContentEncoder interface {
+	// EscapePathContent returns value as it is to be written into the path.
+	EscapePathContent(value string) string
+}
+
+// RawPathContentEncoder writes the value into the path as it is. It is the
+// default, and what generated clients have always done.
+//
+// Go then encodes the URL as it does any other: a space becomes %20 and a
+// double quote %22. The characters which mean something in a URL are not
+// touched, so a value holding one does not arrive as it was sent: '/' starts
+// another path segment, '?' starts the query, '#' starts the fragment, and a
+// '%' is read as the start of an escape.
+type RawPathContentEncoder struct{}
+
+func (RawPathContentEncoder) EscapePathContent(value string) string {
+	return value
+}
+
+// PercentPathContentEncoder percent-encodes the value as one path segment,
+// with url.PathEscape, so that any value arrives as it was sent. OpenAPI 3.1
+// and later require a '/', '?' or '#' in the value of a path parameter to be
+// escaped.
+//
+// The server has to percent-decode the segment before it decodes the value.
+// One which reads the segment as it is on the wire refuses the request, or
+// reads another value: a ',' is sent as %2C, so the JSON of any object with
+// two properties is affected. Use this encoder where the server is known to
+// decode.
+type PercentPathContentEncoder struct{}
+
+func (PercentPathContentEncoder) EscapePathContent(value string) string {
+	return url.PathEscape(value)
+}
+
+// DefaultPathContentEncoder is the PathContentEncoder which generated clients
+// use, through EscapePathContent. It defaults to RawPathContentEncoder. Like
+// DefaultQueryEncoder, set it once during program initialization; it is not
+// safe to mutate concurrently with in-flight requests.
+var DefaultPathContentEncoder PathContentEncoder = RawPathContentEncoder{}
+
+// EscapePathContent escapes the serialized value of a path parameter declared
+// with `content`, with DefaultPathContentEncoder. Generated clients call it
+// for a value they have serialized themselves, which is one of a JSON media
+// type. A value of any other media type is a string the caller supplies, and
+// is written into the path as given.
+func EscapePathContent(value string) string {
+	return DefaultPathContentEncoder.EscapePathContent(value)
+}
