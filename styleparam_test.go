@@ -1141,7 +1141,15 @@ func TestStyleParamEscapesPropertyNames(t *testing.T) {
 		{"form query exploded", "form", true, ParamLocationQuery, "a%20b%26c%3Dd=x"},
 		{"form query", "form", false, ParamLocationQuery, "p=a%20b%26c%3Dd,x"},
 		{"simple path", "simple", false, ParamLocationPath, "a%20b&c=d,x"},
+		{"label path", "label", false, ParamLocationPath, ".a%20b&c=d,x"},
+		{"matrix path", "matrix", false, ParamLocationPath, ";p=a%20b&c=d,x"},
+		{"matrix path exploded", "matrix", true, ParamLocationPath, ";a%20b&c=d=x"},
+
+		// Nothing is escaped in these locations, names or values.
 		{"header", "simple", false, ParamLocationHeader, "a b&c=d,x"},
+		{"header exploded", "simple", true, ParamLocationHeader, "a b&c=d=x"},
+		{"cookie", "simple", false, ParamLocationCookie, "a b&c=d,x"},
+		{"location undefined", "form", true, ParamLocationUndefined, "a b&c=d=x"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1154,4 +1162,21 @@ func TestStyleParamEscapesPropertyNames(t *testing.T) {
 	got, err := StyleParamWithLocation("label", true, "p", ParamLocationPath, map[string]string{"a.b": "c"})
 	require.NoError(t, err)
 	assert.Equal(t, ".a%2Eb=c", got)
+
+	// The names of a struct's fields are escaped as map keys are, and
+	// allowReserved, which is for values, leaves them escaped.
+	type Object struct {
+		Filter string `json:"$filter"`
+	}
+	got, err = StyleParamWithOptions("form", true, "p", Object{Filter: "a/b"}, StyleParamOptions{
+		ParamLocation: ParamLocationQuery,
+		AllowReserved: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "%24filter=a/b", got)
+
+	// A name which needs no escaping is written as it was before.
+	got, err = StyleParamWithLocation("form", true, "p", ParamLocationQuery, map[string]string{"a-b_c.d~e": "x"})
+	require.NoError(t, err)
+	assert.Equal(t, "a-b_c.d~e=x", got)
 }
