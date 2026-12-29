@@ -202,6 +202,10 @@ correct, media-type-defined behavior.
   repeated key. It binds as text when it is indexed (`p[vals][0]=null`,
   which is what `MarshalDeepObject` writes for it) or is one of several
   values (`p[vals]=null&p[vals]=a`).
+- **A key is a value or the parent of subscripts, not both.** Input such
+  as `p[a]=x&p[a][b]=y` asks for `a` to be a string and an object at once.
+  `UnmarshalDeepObject` returns an error for it, and for a key that is
+  spelled two ways (`p[a]=x&p[[a]]=y`), instead of keeping one of the two.
 - **`deepObject` requires `explode: true`.** Non-exploded `deepObject` has
   no well-defined wire format; an error is returned.
 

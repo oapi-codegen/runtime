@@ -125,24 +125,39 @@ type fieldOrValue struct {
 	value  string
 }
 
-func (f *fieldOrValue) appendPathValue(path []string, value string) {
-	fieldName := path[0]
-	if len(path) == 1 {
-		f.fields[fieldName] = fieldOrValue{value: value}
-		return
-	}
-
-	pv, found := f.fields[fieldName]
-	if !found {
-		pv = fieldOrValue{
-			fields: make(map[string]fieldOrValue),
+// appendPathValue records value at path. A path can be given once, and a key
+// is either a value or the parent of subscripts: p[a]=x with p[a][b]=y cannot
+// be both a string and an object, so it is an error and not a choice between
+// the two that depends on the order the keys are visited in.
+func (f *fieldOrValue) appendPathValue(path []string, value string) error {
+	fields := f.fields
+	for i, name := range path {
+		existing, found := fields[name]
+		if i == len(path)-1 {
+			if found {
+				return conflictingPathError(path[:i+1])
+			}
+			fields[name] = fieldOrValue{value: value}
+			return nil
 		}
-		f.fields[fieldName] = pv
+		if !found {
+			existing = fieldOrValue{
+				fields: make(map[string]fieldOrValue),
+			}
+			fields[name] = existing
+		} else if existing.fields == nil {
+			return conflictingPathError(path[:i+1])
+		}
+		fields = existing.fields
 	}
-	pv.appendPathValue(path[1:], value)
+	return nil
 }
 
-func makeFieldOrValue(paths [][]string, values []string) fieldOrValue {
+func conflictingPathError(path []string) error {
+	return fmt.Errorf("conflicting values for [%s]", strings.Join(path, "]["))
+}
+
+func makeFieldOrValue(paths [][]string, values []string) (fieldOrValue, error) {
 
 	f := fieldOrValue{
 		fields: make(map[string]fieldOrValue),
@@ -150,9 +165,11 @@ func makeFieldOrValue(paths [][]string, values []string) fieldOrValue {
 	for i := range paths {
 		path := paths[i]
 		value := values[i]
-		f.appendPathValue(path, value)
+		if err := f.appendPathValue(path, value); err != nil {
+			return fieldOrValue{}, err
+		}
 	}
-	return f
+	return f, nil
 }
 
 // UnmarshalDeepObject decodes deepObject-style query parameters (e.g.
@@ -216,8 +233,11 @@ func unmarshalDeepObject(dst interface{}, paramName string, params url.Values, r
 		paths[i] = strings.Split(path, "][")
 	}
 
-	fieldPaths := makeFieldOrValue(paths, fieldValues)
-	err := assignPathValues(dst, fieldPaths)
+	fieldPaths, err := makeFieldOrValue(paths, fieldValues)
+	if err != nil {
+		return fmt.Errorf("query parameter '%s': %w", paramName, err)
+	}
+	err = assignPathValues(dst, fieldPaths)
 	if err != nil {
 		return fmt.Errorf("error assigning value to destination: %w", err)
 	}
@@ -253,6 +273,11 @@ func fieldIndicesByJSONTag(i interface{}) (map[string]int, error) {
 	fieldMap := make(map[string]int)
 	for i := 0; i < n; i++ {
 		field := t.Field(i)
+		// An unexported field cannot be set, so it is not a field of the
+		// object as far as the input is concerned.
+		if !field.IsExported() {
+			continue
+		}
 		fieldName := getFieldName(field)
 		fieldMap[fieldName] = i
 	}
@@ -269,8 +294,14 @@ func assignPathValues(dst interface{}, pathValues fieldOrValue) error {
 	switch it.Kind() {
 	case reflect.Map:
 		dstMap := reflect.MakeMap(iv.Type())
+		keyType := it.Key()
 		for key, value := range pathValues.fields {
-			dstKey := reflect.ValueOf(key)
+			// A subscript is text, so it can be the key of a map keyed by
+			// string or by a named string type, and of no other.
+			if keyType.Kind() != reflect.String {
+				return errors.New("unhandled map key type: " + keyType.String())
+			}
+			dstKey := reflect.ValueOf(key).Convert(keyType)
 			dstVal := reflect.New(iv.Type().Elem())
 			err := assignPathValues(dstVal.Interface(), value)
 			if err != nil {

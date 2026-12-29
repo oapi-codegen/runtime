@@ -393,6 +393,128 @@ func TestDeepObject_NonIndexedArray(t *testing.T) {
 	})
 }
 
+// A key is either a value or the parent of subscripts, and a path is given
+// once. Input that says both is an error whichever key is seen first: the
+// query is a map, so each case runs enough times to meet both orders.
+func TestDeepObject_ConflictingKeys(t *testing.T) {
+	type Inner struct {
+		A string `json:"a"`
+	}
+	type Filter struct {
+		Name string                 `json:"name"`
+		Vals []string               `json:"vals"`
+		Sub  *Inner                 `json:"sub"`
+		Tags map[string]string      `json:"tags"`
+		Any  map[string]interface{} `json:"any"`
+	}
+
+	for query, wantErr := range map[string]string{
+		"p[name]=x&p[name][b]=y":           "conflicting values for [name]",
+		"p[sub]=x&p[sub][a]=y":             "conflicting values for [sub]",
+		"p[tags][k]=v&p[tags][k][j]=w":     "conflicting values for [tags][k]",
+		"p[any][a][b]=1&p[any][a]=2":       "conflicting values for [any][a]",
+		"p[vals]=a&p[vals][1]=b":           "conflicting values for [vals]",
+		"p[vals]=a&p[vals]=b&p[vals][0]=c": "conflicting values for [vals][0]",
+		"p[name]=x&p[[name]]=y":            "conflicting values for [name]",
+	} {
+		t.Run(query, func(t *testing.T) {
+			params, err := url.ParseQuery(query)
+			require.NoError(t, err)
+
+			for i := 0; i < 50; i++ {
+				var dst Filter
+				err = UnmarshalDeepObject(&dst, "p", params)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), wantErr)
+				assert.Equal(t, Filter{}, dst)
+			}
+		})
+	}
+
+	t.Run("separate keys still bind", func(t *testing.T) {
+		params, err := url.ParseQuery("p[name]=x&p[sub][a]=y&p[tags][k]=v&p[vals][0]=a&p[vals][1]=b")
+		require.NoError(t, err)
+
+		var dst Filter
+		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
+		assert.Equal(t, Filter{
+			Name: "x",
+			Vals: []string{"a", "b"},
+			Sub:  &Inner{A: "y"},
+			Tags: map[string]string{"k": "v"},
+		}, dst)
+	})
+}
+
+// A subscript is text. It is the key of a map keyed by a string type, and an
+// error for a map keyed by anything else, such as the map[bool]T behind a
+// nullable field.
+func TestDeepObject_MapKeyTypes(t *testing.T) {
+	type Label string
+	type Obj struct {
+		Named   map[Label]string `json:"named"`
+		ByBool  map[bool]string  `json:"byBool"`
+		ByInt   map[int]string   `json:"byInt"`
+		Regular map[string]int   `json:"regular"`
+	}
+
+	t.Run("named string key", func(t *testing.T) {
+		params, err := url.ParseQuery("p[named][a]=x&p[regular][b]=2")
+		require.NoError(t, err)
+
+		var dst Obj
+		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
+		assert.Equal(t, map[Label]string{"a": "x"}, dst.Named)
+		assert.Equal(t, map[string]int{"b": 2}, dst.Regular)
+	})
+
+	for _, query := range []string{"p[byBool][true]=x", "p[byInt][1]=x"} {
+		t.Run(query, func(t *testing.T) {
+			params, err := url.ParseQuery(query)
+			require.NoError(t, err)
+
+			var dst Obj
+			err = UnmarshalDeepObject(&dst, "p", params)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "unhandled map key type")
+		})
+	}
+}
+
+// An unexported field, such as the one that holds the raw value of a
+// generated union type, cannot be named by the input.
+func TestDeepObject_UnexportedField(t *testing.T) {
+	type Choice struct {
+		Kind  string `json:"kind"`
+		union string
+	}
+	type Obj struct {
+		Choice Choice `json:"choice"`
+	}
+
+	for _, query := range []string{"p[choice][union]=x", "p[choice][union][a]=x"} {
+		t.Run(query, func(t *testing.T) {
+			params, err := url.ParseQuery(query)
+			require.NoError(t, err)
+
+			var dst Obj
+			err = UnmarshalDeepObject(&dst, "p", params)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "field [union] is not present in destination object")
+			assert.Empty(t, dst.Choice.union)
+		})
+	}
+
+	t.Run("exported fields beside it still bind", func(t *testing.T) {
+		params, err := url.ParseQuery("p[choice][kind]=a")
+		require.NoError(t, err)
+
+		var dst Obj
+		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
+		assert.Equal(t, "a", dst.Choice.Kind)
+	})
+}
+
 // assertDeepObjectWireSafe asserts the marshaled deepObject output is safe to
 // use on the wire and round-trips correctly. Three invariants:
 //
