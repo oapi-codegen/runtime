@@ -16,6 +16,7 @@ package runtime
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -915,6 +916,33 @@ func TestStyleParamNestedStructError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cannot serialize nested object of type runtime.Header")
 	assert.Contains(t, err.Error(), "content: application/json")
+}
+
+// Unexported fields and those tagged `json:"-"` are not part of a styled
+// object.
+func TestStyleParamSkipsIgnoredFields(t *testing.T) {
+	type ignored struct {
+		Name     string `json:"name"`
+		Internal string `json:"-"`
+	}
+	value := ignored{Name: "x", Internal: "secret"}
+
+	got, err := StyleParamWithLocation("form", true, "p", ParamLocationQuery, value)
+	require.NoError(t, err)
+	assert.Equal(t, "name=x", got)
+
+	var bound ignored
+	query := url.Values{"name": {"x"}, "-": {"injected"}}
+	require.NoError(t, BindQueryParameter("form", true, true, "p", query, &bound))
+	assert.Equal(t, ignored{Name: "x"}, bound)
+
+	type unexported struct {
+		Name string `json:"name"`
+		note string
+	}
+	got, err = StyleParamWithLocation("simple", false, "p", ParamLocationPath, unexported{Name: "x", note: "n"})
+	require.NoError(t, err)
+	assert.Equal(t, "name,x", got)
 }
 
 // TestStyleParamNestedArrayError covers oapi-codegen issue #2109: like

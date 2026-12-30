@@ -344,6 +344,10 @@ func structFieldDict(paramName string, value interface{}, repeatArrays bool) (ma
 
 	for i := 0; i < t.NumField(); i++ {
 		fieldT := t.Field(i)
+		// Skip unexported fields and those tagged `json:"-"`.
+		if !fieldT.IsExported() || fieldT.Tag.Get("json") == "-" {
+			continue
+		}
 		// Find the json annotation on the field, and use the json specified
 		// name if available, otherwise, just the field name.
 		tag := fieldT.Tag.Get("json")
