@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"encoding/json"
+	"math"
 	"net/url"
 	"reflect"
 	"strings"
@@ -11,6 +13,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/oapi-codegen/runtime/types"
 )
 
 type InnerArrayObject struct {
@@ -375,8 +379,8 @@ func TestDeepObject_NonIndexedArray(t *testing.T) {
 	})
 
 	// A []byte is a string in the API (format: byte), not an array, so a
-	// single value must not become an array of one uint8. Its base64 text is
-	// not decoded yet either:
+	// single value must not become an array of one uint8. It is the base64
+	// text of the bytes:
 	// https://github.com/oapi-codegen/runtime/issues/225
 	t.Run("byte slice is not an array of one element", func(t *testing.T) {
 		params := url.Values{}
@@ -389,7 +393,7 @@ func TestDeepObject_NonIndexedArray(t *testing.T) {
 		var dst Blob
 		err := UnmarshalDeepObject(&dst, "p", params)
 		require.NoError(t, err)
-		assert.Empty(t, dst.Data)
+		assert.Equal(t, []byte("abc"), dst.Data)
 	})
 }
 
@@ -993,4 +997,515 @@ func TestDeepObject_IntegerOverflow(t *testing.T) {
 			assert.Contains(t, err.Error(), "overflows")
 		})
 	}
+}
+
+// The unsigned integer kinds bind as the signed ones do, as properties and as
+// array elements: https://github.com/oapi-codegen/runtime/issues/224
+func TestDeepObject_UnsignedIntegers(t *testing.T) {
+	type Count uint16
+	type Page struct {
+		Limit  uint32   `json:"limit"`
+		Offset *uint    `json:"offset,omitempty"`
+		Small  uint8    `json:"small"`
+		Named  Count    `json:"named"`
+		Max    uint64   `json:"max"`
+		IDs    []uint64 `json:"ids"`
+	}
+
+	t.Run("round trip", func(t *testing.T) {
+		offset := uint(3)
+		src := Page{Limit: 10, Offset: &offset, Small: 255, Named: 7, Max: math.MaxUint64, IDs: []uint64{1, 2}}
+
+		wire, err := MarshalDeepObject(src, "p")
+		require.NoError(t, err)
+		assert.Equal(t, "p[ids][0]=1&p[ids][1]=2&p[limit]=10&p[max]=18446744073709551615&p[named]=7&p[offset]=3&p[small]=255", wire)
+
+		params, err := url.ParseQuery(wire)
+		require.NoError(t, err)
+
+		var dst Page
+		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
+		assert.Equal(t, src, dst)
+
+		var bound Page
+		require.NoError(t, BindQueryParameterWithOptions("deepObject", true, true, "p", params, &bound, BindQueryParameterOptions{}))
+		assert.Equal(t, src, bound)
+	})
+
+	t.Run("array given by a repeated key or by one value", func(t *testing.T) {
+		for query, want := range map[string][]uint64{
+			"p[ids]=1&p[ids]=2": {1, 2},
+			"p[ids]=1":          {1},
+		} {
+			params, err := url.ParseQuery(query)
+			require.NoError(t, err)
+
+			var dst Page
+			require.NoError(t, UnmarshalDeepObject(&dst, "p", params), query)
+			assert.Equal(t, want, dst.IDs, query)
+		}
+	})
+
+	for query, wantErr := range map[string]string{
+		"p[small]=256":                "overflows",
+		"p[named]=65536":              "overflows",
+		"p[limit]=4294967296":         "overflows",
+		"p[max]=18446744073709551616": "expected a valid unsigned int",
+		"p[limit]=-1":                 "expected a valid unsigned int",
+		"p[limit]=1.5":                "expected a valid unsigned int",
+		"p[limit]=":                   "expected a valid unsigned int",
+		"p[offset]=abc":               "expected a valid unsigned int",
+		"p[ids][0]=1&p[ids][1]=x":     "expected a valid unsigned int",
+	} {
+		t.Run(query, func(t *testing.T) {
+			params, err := url.ParseQuery(query)
+			require.NoError(t, err)
+
+			var dst Page
+			err = UnmarshalDeepObject(&dst, "p", params)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), wantErr)
+		})
+	}
+}
+
+// A []byte is a string with format: byte. It is written as base64 text and
+// read back from it: https://github.com/oapi-codegen/runtime/issues/225
+func TestDeepObject_ByteSlice(t *testing.T) {
+	type Raw []byte
+	type Blob struct {
+		Name  string   `json:"name"`
+		Data  []byte   `json:"data"`
+		Opt   *[]byte  `json:"opt,omitempty"`
+		Named Raw      `json:"named"`
+		Parts [][]byte `json:"parts"`
+	}
+
+	t.Run("round trip", func(t *testing.T) {
+		// 0xfb 0xff is "+/8=" in base64, each character of which has to be
+		// escaped in a query string.
+		src := Blob{
+			Name:  "x",
+			Data:  []byte("abc"),
+			Opt:   &[]byte{0xfb, 0xff},
+			Named: Raw("hi"),
+			Parts: [][]byte{[]byte("a"), {}, []byte("b")},
+		}
+
+		wire, err := MarshalDeepObject(src, "p")
+		require.NoError(t, err)
+		assert.Equal(t, "p[data]=YWJj&p[name]=x&p[named]=aGk%3D&p[opt]=%2B%2F8%3D&p[parts][0]=YQ%3D%3D&p[parts][1]=&p[parts][2]=Yg%3D%3D", wire)
+
+		var dst Blob
+		assertDeepObjectWireSafe(t, wire, "p", &dst, src)
+
+		params, err := url.ParseQuery(wire)
+		require.NoError(t, err)
+
+		var bound Blob
+		require.NoError(t, BindQueryParameterWithOptions("deepObject", true, true, "p", params, &bound, BindQueryParameterOptions{}))
+		assert.Equal(t, src, bound)
+	})
+
+	// The same alphabets and padding that the other styles accept.
+	t.Run("unpadded and URL-safe text", func(t *testing.T) {
+		for _, text := range []string{"+/8=", "+/8", "-_8=", "-_8"} {
+			params := url.Values{}
+			params.Set("p[data]", text)
+
+			var dst Blob
+			require.NoError(t, UnmarshalDeepObject(&dst, "p", params), text)
+			assert.Equal(t, []byte{0xfb, 0xff}, dst.Data, text)
+		}
+	})
+
+	t.Run("text which is not base64 is an error", func(t *testing.T) {
+		for _, query := range []string{"p[data]=a*b", "p[opt]=a*b", "p[named]=a*b", "p[parts][0]=a*b"} {
+			params, err := url.ParseQuery(query)
+			require.NoError(t, err)
+
+			var dst Blob
+			err = UnmarshalDeepObject(&dst, "p", params)
+			require.Error(t, err, query)
+			assert.Contains(t, err.Error(), "base64", query)
+		}
+	})
+
+	// "null" is what versions before v1.11.0 wrote for a nil []byte in a
+	// field without omitempty, so it is no bytes, and not the three bytes
+	// which it is the base64 text of. The README describes this limit.
+	t.Run("null and empty values are no bytes", func(t *testing.T) {
+		for _, query := range []string{"p[data]=", "p[data]=null"} {
+			params, err := url.ParseQuery(query)
+			require.NoError(t, err)
+
+			var dst Blob
+			require.NoError(t, UnmarshalDeepObject(&dst, "p", params), query)
+			assert.Empty(t, dst.Data, query)
+		}
+
+		params, err := url.ParseQuery("p[opt]=null")
+		require.NoError(t, err)
+
+		var dst Blob
+		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
+		assert.Nil(t, dst.Opt)
+	})
+
+	// It was an error before too, for want of a case for uint8.
+	t.Run("elements are an error", func(t *testing.T) {
+		for _, query := range []string{"p[data][0]=97", "p[data]=YQ&p[data]=Yg", "p[named][0]=97"} {
+			params, err := url.ParseQuery(query)
+			require.NoError(t, err)
+
+			var dst Blob
+			err = UnmarshalDeepObject(&dst, "p", params)
+			require.Error(t, err, query)
+			assert.Contains(t, err.Error(), "got subscripts", query)
+		}
+	})
+}
+
+// nullAwareBinder is a type which reads the text "null" itself.
+type nullAwareBinder struct {
+	Text string
+}
+
+func (b *nullAwareBinder) Bind(src string) error {
+	b.Text = "bound:" + src
+	return nil
+}
+
+func (b nullAwareBinder) MarshalJSON() ([]byte, error) {
+	return json.Marshal(b.Text)
+}
+
+// selfMarshaledObject writes an object of its own, with a null in it.
+type selfMarshaledObject struct {
+	Hidden *int `json:"hidden"`
+}
+
+func (selfMarshaledObject) MarshalJSON() ([]byte, error) {
+	return []byte(`{"a":null,"hidden":null}`), nil
+}
+
+// A nil pointer, slice, map or interface in a struct field is left out of the
+// query string, and the "null" that versions before v1.11.0 wrote for it still
+// reads as a field which is not set:
+// https://github.com/oapi-codegen/runtime/issues/226
+func TestDeepObject_NilFields(t *testing.T) {
+	type Inner struct {
+		A string `json:"a"`
+		B *int   `json:"b"`
+	}
+	type Filter struct {
+		Op     string            `json:"op"`
+		Name   *string           `json:"name"`
+		Count  *int              `json:"count"`
+		Limit  *uint32           `json:"limit"`
+		Flag   *bool             `json:"flag"`
+		Ratio  *float64          `json:"ratio"`
+		ID     *uuid.UUID        `json:"id"`
+		When   *time.Time        `json:"when"`
+		Day    *types.Date       `json:"day"`
+		Binder *MockBinder       `json:"binder"`
+		Vals   []string          `json:"vals"`
+		PVals  *[]string         `json:"pvals"`
+		Data   []byte            `json:"data"`
+		Meta   map[string]string `json:"meta"`
+		PMeta  *map[string]int   `json:"pmeta"`
+		Sub    *Inner            `json:"sub"`
+		Any    interface{}       `json:"any"`
+	}
+
+	// What versions before v1.11.0 wrote for Filter{Op: "eq"}.
+	const nullWire = "p[any]=null&p[binder]=null&p[count]=null&p[data]=null&p[day]=null&p[flag]=null&p[id]=null&p[limit]=null&p[meta]=null&p[name]=null&p[op]=eq&p[pmeta]=null&p[pvals]=null&p[ratio]=null&p[sub]=null&p[vals]=null&p[when]=null"
+
+	t.Run("nil fields are left out", func(t *testing.T) {
+		src := Filter{Op: "eq"}
+
+		wire, err := MarshalDeepObject(src, "p")
+		require.NoError(t, err)
+		assert.Equal(t, "p[op]=eq", wire)
+
+		params, err := url.ParseQuery(wire)
+		require.NoError(t, err)
+
+		var dst Filter
+		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
+		assert.Equal(t, src, dst)
+	})
+
+	t.Run("an object with nothing but nil fields writes nothing", func(t *testing.T) {
+		wire, err := MarshalDeepObject(Inner{}, "p")
+		require.NoError(t, err)
+		assert.Equal(t, "p[a]=", wire)
+
+		type AllNil struct {
+			A *string  `json:"a"`
+			B []string `json:"b"`
+		}
+		wire, err = MarshalDeepObject(AllNil{}, "p")
+		require.NoError(t, err)
+		assert.Empty(t, wire)
+
+		wire, err = MarshalDeepObject(&AllNil{}, "p")
+		require.NoError(t, err)
+		assert.Empty(t, wire)
+	})
+
+	t.Run("nil fields of nested objects are left out", func(t *testing.T) {
+		type Outer struct {
+			Sub   *Inner           `json:"sub"`
+			Items []Inner          `json:"items"`
+			ByKey map[string]Inner `json:"byKey"`
+			Any   interface{}      `json:"any"`
+		}
+		src := Outer{
+			Sub:   &Inner{A: "x"},
+			Items: []Inner{{A: "y"}, {A: "z"}},
+			ByKey: map[string]Inner{"k": {A: "w"}},
+			Any:   Inner{A: "v"},
+		}
+
+		wire, err := MarshalDeepObject(src, "p")
+		require.NoError(t, err)
+		assert.Equal(t, "p[any][a]=v&p[byKey][k][a]=w&p[items][0][a]=y&p[items][1][a]=z&p[sub][a]=x", wire)
+
+		// As StyleParamWithOptions passes an array on.
+		wire, err = MarshalDeepObject([]interface{}{Inner{A: "y"}, &Inner{A: "z"}}, "p")
+		require.NoError(t, err)
+		assert.Equal(t, "p[0][a]=y&p[1][a]=z", wire)
+	})
+
+	// Leaving these out would move the elements of the array, and lose the
+	// key of the map, so they are written as before, and read back as nil.
+	t.Run("a nil array element or map value is still written", func(t *testing.T) {
+		one := 1
+		type Holder struct {
+			Ptrs  []*int                 `json:"ptrs"`
+			ByKey map[string]*int        `json:"byKey"`
+			Any   map[string]interface{} `json:"any"`
+		}
+		src := Holder{
+			Ptrs:  []*int{nil, &one},
+			ByKey: map[string]*int{"a": nil, "b": &one},
+			Any:   map[string]interface{}{"c": nil},
+		}
+
+		wire, err := MarshalDeepObject(src, "p")
+		require.NoError(t, err)
+		assert.Equal(t, "p[any][c]=null&p[byKey][a]=null&p[byKey][b]=1&p[ptrs][0]=null&p[ptrs][1]=1", wire)
+
+		params, err := url.ParseQuery(wire)
+		require.NoError(t, err)
+
+		var dst Holder
+		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
+		assert.Equal(t, src, dst)
+	})
+
+	t.Run("a type which writes its own JSON is written as it marshals", func(t *testing.T) {
+		type Holder struct {
+			Own selfMarshaledObject `json:"own"`
+		}
+		wire, err := MarshalDeepObject(Holder{}, "p")
+		require.NoError(t, err)
+		assert.Equal(t, "p[own][a]=null&p[own][hidden]=null", wire)
+	})
+
+	t.Run("MarshalDeepObjectWritesNilFields restores null", func(t *testing.T) {
+		MarshalDeepObjectWritesNilFields = true
+		t.Cleanup(func() { MarshalDeepObjectWritesNilFields = false })
+
+		wire, err := MarshalDeepObject(Filter{Op: "eq"}, "p")
+		require.NoError(t, err)
+		assert.Equal(t, nullWire, wire)
+	})
+
+	t.Run("null reads as a field which is not set", func(t *testing.T) {
+		params, err := url.ParseQuery(nullWire)
+		require.NoError(t, err)
+
+		var dst Filter
+		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
+
+		// A string is the exception: "null" is text which it can hold, and
+		// nothing tells the two apart. The README describes this limit.
+		require.NotNil(t, dst.Name)
+		assert.Equal(t, "null", *dst.Name)
+		dst.Name = nil
+
+		// A slice and a map with nothing in them, as before.
+		assert.Empty(t, dst.Vals)
+		assert.Empty(t, dst.Data)
+		assert.Empty(t, dst.Meta)
+		dst.Vals, dst.Data, dst.Meta = nil, nil, nil
+
+		assert.Equal(t, Filter{Op: "eq"}, dst)
+
+		var bound Filter
+		require.NoError(t, BindQueryParameterWithOptions("deepObject", true, true, "p", params, &bound, BindQueryParameterOptions{}))
+		assert.Nil(t, bound.Count)
+		assert.Nil(t, bound.Sub)
+	})
+
+	t.Run("null is still an error for a field which is not optional", func(t *testing.T) {
+		type Required struct {
+			Count int       `json:"count"`
+			Flag  bool      `json:"flag"`
+			ID    uuid.UUID `json:"id"`
+		}
+		for _, query := range []string{"p[count]=null", "p[flag]=null", "p[id]=null"} {
+			params, err := url.ParseQuery(query)
+			require.NoError(t, err)
+
+			var dst Required
+			require.Error(t, UnmarshalDeepObject(&dst, "p", params), query)
+		}
+	})
+
+	t.Run("a type which reads null itself is given it", func(t *testing.T) {
+		type Holder struct {
+			Own *nullAwareBinder `json:"own"`
+		}
+		params, err := url.ParseQuery("p[own]=null")
+		require.NoError(t, err)
+
+		var dst Holder
+		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
+		require.NotNil(t, dst.Own)
+		assert.Equal(t, "bound:null", dst.Own.Text)
+	})
+
+	t.Run("other values of optional fields bind as before", func(t *testing.T) {
+		params, err := url.ParseQuery("p[name]=a&p[count]=2&p[sub][a]=x&p[pvals]=v&p[pmeta][k]=1&p[sub][b]=null")
+		require.NoError(t, err)
+
+		var dst Filter
+		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
+		name, count := "a", 2
+		assert.Equal(t, Filter{
+			Name:  &name,
+			Count: &count,
+			PVals: &[]string{"v"},
+			PMeta: &map[string]int{"k": 1},
+			Sub:   &Inner{A: "x"},
+		}, dst)
+
+		params, err = url.ParseQuery("p[count]=abc")
+		require.NoError(t, err)
+		require.Error(t, UnmarshalDeepObject(&dst, "p", params))
+	})
+}
+
+// Input which does not have the shape of the destination is an error: a value
+// where the destination is an object, or subscripts where it is read from one
+// value: https://github.com/oapi-codegen/runtime/issues/227
+func TestDeepObject_ShapeMismatch(t *testing.T) {
+	type Inner struct {
+		A string `json:"a"`
+	}
+	type Outer struct {
+		Sub    Inner             `json:"sub"`
+		PSub   *Inner            `json:"psub"`
+		Items  []Inner           `json:"items"`
+		Tags   map[string]string `json:"tags"`
+		Name   string            `json:"name"`
+		PName  *string           `json:"pname"`
+		Count  int               `json:"count"`
+		Limit  uint              `json:"limit"`
+		Ratio  float64           `json:"ratio"`
+		Flag   bool              `json:"flag"`
+		When   time.Time         `json:"when"`
+		Day    types.Date        `json:"day"`
+		ID     uuid.UUID         `json:"id"`
+		Binder MockBinder        `json:"binder"`
+		ByBool map[bool]string   `json:"byBool"`
+	}
+
+	for query, wantErr := range map[string]string{
+		"p[sub]=foo":                "expected an object, got the value 'foo'",
+		"p[psub]=foo":               "expected an object, got the value 'foo'",
+		"p[items][0]=foo":           "expected an object, got the value 'foo'",
+		"p[items]=foo":              "expected an object, got the value 'foo'",
+		"p[items]=foo&p[items]=bar": "expected an object, got the value 'foo'",
+		"p[tags]=foo":               "expected an object, got the value 'foo'",
+		"p[name][x]=foo":            "expected a value for a destination of type string, got subscripts",
+		"p[name][0]=foo":            "expected a value for a destination of type string, got subscripts",
+		"p[name]=foo&p[name]=bar":   "expected a value for a destination of type string, got subscripts",
+		"p[pname][x]=foo":           "expected a value for a destination of type string, got subscripts",
+		"p[count][x]=1":             "got subscripts",
+		"p[limit][x]=1":             "got subscripts",
+		"p[ratio][x]=1":             "got subscripts",
+		"p[flag][x]=true":           "got subscripts",
+		"p[when][x]=2024-01-15":     "got subscripts",
+		"p[day][x]=2024-01-15":      "got subscripts",
+		"p[id][x]=1":                "got subscripts",
+		"p[binder][x]=2024-01-15":   "got subscripts",
+	} {
+		t.Run(query, func(t *testing.T) {
+			params, err := url.ParseQuery(query)
+			require.NoError(t, err)
+
+			var dst Outer
+			err = UnmarshalDeepObject(&dst, "p", params)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), wantErr)
+
+			var bound Outer
+			require.Error(t, BindQueryParameterWithOptions("deepObject", true, true, "p", params, &bound, BindQueryParameterOptions{}))
+		})
+	}
+
+	// An empty value and "null" stand for nothing, so they are an object
+	// with no properties, as they are an array with no elements.
+	t.Run("empty and null values are an object with no properties", func(t *testing.T) {
+		for _, query := range []string{"p[sub]=", "p[sub]=null", "p[tags]=", "p[tags]=null", "p[psub]="} {
+			params, err := url.ParseQuery(query)
+			require.NoError(t, err)
+
+			var dst Outer
+			require.NoError(t, UnmarshalDeepObject(&dst, "p", params), query)
+			assert.Empty(t, dst.Sub, query)
+			assert.Empty(t, dst.Tags, query)
+		}
+
+		params, err := url.ParseQuery("p[items][0]=null&p[items][1][a]=x")
+		require.NoError(t, err)
+
+		var dst Outer
+		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
+		assert.Equal(t, []Inner{{}, {A: "x"}}, dst.Items)
+	})
+
+	// The map[bool]T behind a nullable field is not read from subscripts,
+	// which TestDeepObject_MapKeyTypes covers, and has never been read from a
+	// value. That is not changed here: the value is still not bound.
+	t.Run("a value for a map keyed by bool is left as it was", func(t *testing.T) {
+		params, err := url.ParseQuery("p[byBool]=foo")
+		require.NoError(t, err)
+
+		var dst Outer
+		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
+		assert.Empty(t, dst.ByBool)
+	})
+
+	t.Run("matching shapes still bind", func(t *testing.T) {
+		params, err := url.ParseQuery("p[sub][a]=x&p[psub][a]=y&p[items][0][a]=z&p[tags][k]=v&p[name]=n&p[pname]=m&p[count]=1")
+		require.NoError(t, err)
+
+		var dst Outer
+		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
+		pname := "m"
+		assert.Equal(t, Outer{
+			Sub:   Inner{A: "x"},
+			PSub:  &Inner{A: "y"},
+			Items: []Inner{{A: "z"}},
+			Tags:  map[string]string{"k": "v"},
+			Name:  "n",
+			PName: &pname,
+			Count: 1,
+		}, dst)
+	})
 }

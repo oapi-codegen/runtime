@@ -255,13 +255,57 @@ percent-encodes those.
   element. The form with empty brackets, `p[vals][]=a`, is not read and
   returns an error.
 - **A key given once with the value `null`, or with no value, is an array
-  with no elements.** `MarshalDeepObject` writes `p[vals]=null` for a nil
-  slice in a field without `omitempty`, and `UnmarshalDeepObject` has to
-  keep reading that as "no elements". An array whose only element is the
-  string `null` or the empty string therefore cannot be sent as a single
-  repeated key. It binds as text when it is indexed (`p[vals][0]=null`,
-  which is what `MarshalDeepObject` writes for it) or is one of several
-  values (`p[vals]=null&p[vals]=a`).
+  with no elements.** Before v1.11.0 `MarshalDeepObject` wrote
+  `p[vals]=null` for a nil slice in a field without `omitempty`, and
+  `UnmarshalDeepObject` has to keep reading that as "no elements". An array
+  whose only element is the string `null` or the empty string therefore
+  cannot be sent as a single repeated key. It binds as text when it is
+  indexed (`p[vals][0]=null`, which is what `MarshalDeepObject` writes for
+  it) or is one of several values (`p[vals]=null&p[vals]=a`).
+- **A nil field is left out.** OpenAPI defines no way to write `null` in a
+  `deepObject`, so `MarshalDeepObject` writes nothing for a struct field
+  which holds a nil pointer, slice, map or interface, as the other styles
+  do. An object whose fields are all nil writes nothing at all, like an
+  object with no properties, and a server which requires the parameter
+  takes it as missing.
+
+  Before v1.11.0 such a field was written as `p[field]=null` unless it was
+  tagged `omitempty`. To restore that, set the package-level variable once
+  during program initialization (it is not safe to mutate concurrently with
+  in-flight requests):
+
+  ```go
+  func init() {
+      runtime.MarshalDeepObjectWritesNilFields = true
+  }
+  ```
+
+  Three things are written as `null` either way, since leaving them out
+  would lose more: a nil element of an array, which holds the place of the
+  elements after it, a nil value of a map, which is there for its key, and
+  whatever a type with its own `MarshalJSON` writes as `null`.
+- **`null` is read as a field which is not set.** `UnmarshalDeepObject`
+  reads both forms. `p[count]=null` leaves a pointer field nil, and gives a
+  slice, a map or a struct with nothing in it. For a field which is not a
+  pointer and has no such empty value, a number or a boolean, it is an
+  error.
+- **A string can not tell `null` from the text `null`.** `p[name]=null`
+  binds the four characters to a `string` and to a `*string`, as it always
+  has, since that is a value the property can have. A client older than
+  v1.11.0 which sends a nil `*string` in a field without `omitempty` is
+  therefore read as the string `null`. The same goes for any type whose own
+  `Bind` or `UnmarshalText` accepts the text.
+- **A `[]byte` property is base64 text.** It is a `type: string, format:
+  byte` property, not an array: `p[data]=YWJj` binds the bytes `abc`, and
+  text which is not base64 is an error. `null`, which versions before
+  v1.11.0 wrote for a nil `[]byte`, is no bytes, so the three bytes `0x9e
+  0xe9 0x65`, whose base64 text is `null`, cannot be sent as the whole of
+  such a property.
+- **The input has to have the shape of the destination.** A value where the
+  destination is an object or a map (`p[sub]=x`), and subscripts where it
+  is a string, a number or another single value (`p[name][x]=y`), are
+  errors. An empty value and `null` stand for nothing, and are accepted for
+  an object as they are for an array.
 - **A key is a value or the parent of subscripts, not both.** Input such
   as `p[a]=x&p[a][b]=y` asks for `a` to be a string and an object at once.
   `UnmarshalDeepObject` returns an error for it, and for a key that is
@@ -347,9 +391,10 @@ percent-encodes those.
 
 #### Type-conversion edge cases
 
-- **`null`** in a struct field marshals to the literal string `"null"` in
-  `deepObject` output. There is no distinct OpenAPI representation for
-  absent vs. JSON-null in query parameters.
+- **`null`** has no representation in a query parameter, so a nil struct
+  field is left out of `deepObject` output, as it is in the other styles. A
+  nil array element or map value is still written as the literal string
+  `null`. See [`deepObject`](#deepobject).
 - **`time.Time` and `types.Date`** are formatted via RFC 3339 and
   `2006-01-02` respectively when used as primitives in any style. If you
   want a different format, wrap the field in a type that implements
