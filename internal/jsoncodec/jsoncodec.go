@@ -34,7 +34,7 @@ type Streaming interface {
 // than through encoding/json's Encoder and Decoder promoted from Std.
 type Std struct{}
 
-func (Std) Marshal(v any) ([]byte, error)      { return json.Marshal(v) }
+func (Std) Marshal(v any) ([]byte, error)      { return marshalDefault(v) }
 func (Std) Unmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }
 
 // std is the default codec: Std, plus encoding/json's Encoder and Decoder for
