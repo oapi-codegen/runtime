@@ -1000,7 +1000,19 @@ func BindRawQueryParameter(style string, explode bool, required bool, paramName 
 		// on commas. Per the OpenAPI specification, explode has no effect on
 		// primitive types. Comma splitting is only meaningful for array and
 		// object types.
-		if k != reflect.Slice && k != reflect.Struct && k != reflect.Map {
+		isScalar := k != reflect.Slice && k != reflect.Struct && k != reflect.Map
+		if k == reflect.Struct {
+			// Structs such as types.Date and time.Time are bound from a
+			// single string, not decomposed into key-value pairs.
+			switch output.(type) {
+			case Binder, encoding.TextUnmarshaler:
+				isScalar = true
+			default:
+				isScalar = t.ConvertibleTo(reflect.TypeFor[time.Time]()) ||
+					t.ConvertibleTo(reflect.TypeFor[types.Date]())
+			}
+		}
+		if isScalar {
 			decoded, err := url.QueryUnescape(rawValues[0])
 			if err != nil {
 				return fmt.Errorf("error decoding query parameter '%s' value %q: %w", paramName, rawValues[0], err)
