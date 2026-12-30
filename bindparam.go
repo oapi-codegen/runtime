@@ -152,6 +152,10 @@ func BindStyledParameterWithOptions(style string, paramName string, value string
 
 	// If the destination implements encoding.TextUnmarshaler we use it for binding
 	if tu, ok := dest.(encoding.TextUnmarshaler); ok {
+		value, err := trimScalarStylePrefix(style, opts.Explode, paramName, value)
+		if err != nil {
+			return err
+		}
 		if err := tu.UnmarshalText([]byte(value)); err != nil {
 			return fmt.Errorf("error unmarshaling '%s' text as %T: %w", value, dest, err)
 		}
@@ -202,42 +206,49 @@ func BindStyledParameterWithOptions(style string, paramName string, value string
 		return bindSplitPartsToDestinationArray(parts, dest)
 	}
 
-	// For primitive types, only label and matrix styles carry a prefix that
-	// has to be stripped. The value is never split: a scalar's value is data,
-	// so a delimiter inside it (which the encoder percent-escapes and the
-	// router decodes before we see it) must survive binding. Splitting here
-	// rejected valid values such as "big,red" or "big.red", see
-	// https://github.com/oapi-codegen/runtime/issues/114 and
-	// https://github.com/oapi-codegen/runtime/issues/175.
-	switch style {
-	case "label":
-		// Both exploded and non-exploded labels are ".value".
-		if !strings.HasPrefix(value, ".") {
-			return fmt.Errorf("error splitting parameter '%s': invalid format for label parameter '%s', should start with '.'", paramName, paramName)
-		}
-		value = value[1:]
-	case "matrix":
-		// Both exploded and non-exploded matrix scalars are ";name=value".
-		prefix := ";" + paramName + "="
-		if opts.Explode {
-			// The exploded splitter has always tolerated a missing "name="
-			// on a value, so only the leading ';' is required here.
-			if !strings.HasPrefix(value, ";") {
-				return fmt.Errorf("error splitting parameter '%s': invalid format for matrix parameter '%s', should start with ';'", paramName, paramName)
-			}
-			value = strings.TrimPrefix(value[1:], paramName+"=")
-		} else {
-			if !strings.HasPrefix(value, prefix) {
-				return fmt.Errorf("error splitting parameter '%s': expected parameter '%s' to start with %s", paramName, paramName, prefix)
-			}
-			value = strings.TrimPrefix(value, prefix)
-		}
+	value, err = trimScalarStylePrefix(style, opts.Explode, paramName, value)
+	if err != nil {
+		return err
 	}
 	return BindStringToObjectWithOptions(value, dest, BindStringToObjectOptions{
 		Type:   opts.Type,
 		Format: opts.Format,
 		Types:  opts.Types,
 	})
+}
+
+// trimScalarStylePrefix removes the prefix which the style puts on a scalar
+// value. Only label and matrix styles carry one. The value is never split: a
+// scalar's value is data, so a delimiter inside it (which the encoder
+// percent-escapes and the router decodes before we see it) must survive
+// binding. Splitting here rejected valid values such as "big,red" or
+// "big.red", see https://github.com/oapi-codegen/runtime/issues/114 and
+// https://github.com/oapi-codegen/runtime/issues/175.
+func trimScalarStylePrefix(style string, explode bool, paramName string, value string) (string, error) {
+	switch style {
+	case "label":
+		// Both exploded and non-exploded labels are ".value".
+		if !strings.HasPrefix(value, ".") {
+			return "", fmt.Errorf("error splitting parameter '%s': invalid format for label parameter '%s', should start with '.'", paramName, paramName)
+		}
+		return value[1:], nil
+	case "matrix":
+		// Both exploded and non-exploded matrix scalars are ";name=value".
+		prefix := ";" + paramName + "="
+		if explode {
+			// The exploded splitter has always tolerated a missing "name="
+			// on a value, so only the leading ';' is required here.
+			if !strings.HasPrefix(value, ";") {
+				return "", fmt.Errorf("error splitting parameter '%s': invalid format for matrix parameter '%s', should start with ';'", paramName, paramName)
+			}
+			return strings.TrimPrefix(value[1:], paramName+"="), nil
+		}
+		if !strings.HasPrefix(value, prefix) {
+			return "", fmt.Errorf("error splitting parameter '%s': expected parameter '%s' to start with %s", paramName, paramName, prefix)
+		}
+		return strings.TrimPrefix(value, prefix), nil
+	}
+	return value, nil
 }
 
 // unescapeStyledParameterValue removes the escaping which the location of a
