@@ -16,6 +16,21 @@ import (
 	"github.com/oapi-codegen/runtime/types"
 )
 
+// MarshalDeepObjectWritesNilFields makes MarshalDeepObject write the text
+// "null" for a struct field which holds a nil pointer, slice, map or
+// interface and is not tagged omitempty, as it did before v1.11.0.
+//
+// By default such a field is left out, as it is in the other styles: OpenAPI
+// defines no way to write null in a deepObject, and a server can not tell the
+// text from a string property whose value is "null". Set it when the server
+// which reads the parameter expects to be sent p[field]=null.
+//
+// UnmarshalDeepObject needs no setting: it reads both forms.
+//
+// Like DefaultQueryEncoder, set it once during program initialization; it is
+// not safe to mutate concurrently with in-flight requests.
+var MarshalDeepObjectWritesNilFields bool
+
 func marshalDeepObject(in interface{}, path []string) ([]string, error) {
 	var result []string
 
@@ -105,6 +120,9 @@ func MarshalDeepObject(i interface{}, paramName string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to unmarshal JSON: %w", err)
 	}
+	if !MarshalDeepObjectWritesNilFields {
+		dropNilFields(v, i2)
+	}
 	fields, err := marshalDeepObject(i2, nil)
 	if err != nil {
 		return "", fmt.Errorf("error traversing JSON structure: %w", err)
@@ -120,9 +138,103 @@ func MarshalDeepObject(i interface{}, paramName string) (string, error) {
 	return strings.Join(fields, "&"), nil
 }
 
+// dropNilFields removes from decoded, the JSON which v was marshaled to, each
+// member of an object which is null because the struct field it was written
+// from is nil. JSON has lost that by the time it is decoded: the null of a nil
+// field looks like the null which is a value of a map or of an interface, and
+// that one is data, so it stays.
+//
+// v is followed only while the JSON mirrors it. A type which writes its own
+// JSON is left as it marshaled itself, and so is anything else which does not
+// line up.
+func dropNilFields(v reflect.Value, decoded interface{}) {
+	for v.IsValid() && (v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface) {
+		if v.IsNil() {
+			return
+		}
+		v = v.Elem()
+	}
+	if !v.IsValid() {
+		return
+	}
+	t := v.Type()
+	if pt := reflect.PointerTo(t); pt.Implements(reflect.TypeFor[json.Marshaler]()) ||
+		pt.Implements(reflect.TypeFor[encoding.TextMarshaler]()) {
+		return
+	}
+
+	switch t.Kind() {
+	case reflect.Struct:
+		object, ok := decoded.(map[string]interface{})
+		if !ok {
+			return
+		}
+		for i := 0; i < t.NumField(); i++ {
+			field := t.Field(i)
+			if !field.IsExported() || field.Tag.Get("json") == "-" {
+				continue
+			}
+			name := getFieldName(field)
+			member, found := object[name]
+			if !found {
+				continue
+			}
+			fieldValue := v.Field(i)
+			if member != nil {
+				dropNilFields(fieldValue, member)
+				continue
+			}
+			switch fieldValue.Kind() {
+			case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Interface:
+				if fieldValue.IsNil() {
+					delete(object, name)
+				}
+			}
+		}
+	case reflect.Map:
+		object, ok := decoded.(map[string]interface{})
+		if !ok || t.Key().Kind() != reflect.String {
+			return
+		}
+		iter := v.MapRange()
+		for iter.Next() {
+			if member, found := object[iter.Key().String()]; found {
+				dropNilFields(iter.Value(), member)
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		array, ok := decoded.([]interface{})
+		if !ok || len(array) != v.Len() {
+			return
+		}
+		for i := range array {
+			dropNilFields(v.Index(i), array[i])
+		}
+	}
+}
+
 type fieldOrValue struct {
 	fields map[string]fieldOrValue
 	value  string
+}
+
+// isValue reports whether f is a value, as p[a]=x gives a, and not the parent
+// of subscripts, as p[a][b]=x does.
+func (f fieldOrValue) isValue() bool {
+	return len(f.fields) == 0
+}
+
+// isNull reports whether f is the value "null". MarshalDeepObject writes that
+// for a nil element of an array and a nil value of a map, and before v1.11.0
+// wrote it for a nil struct field as well.
+func (f fieldOrValue) isNull() bool {
+	return f.isValue() && f.value == "null"
+}
+
+// isBlank reports whether f is a value which stands for nothing: no text, or
+// "null".
+func (f fieldOrValue) isBlank() bool {
+	return f.isValue() && (f.value == "" || f.value == "null")
 }
 
 // appendPathValue records value at path. A path can be given once, and a key
@@ -285,6 +397,25 @@ func fieldIndicesByJSONTag(i interface{}) (map[string]int, error) {
 	return fieldMap, nil
 }
 
+// bindsOneValue reports whether a destination of type t is read from one
+// value, as a string, a number or a date is, and not from the subscripts
+// under its key, as an object, an array or a map is. A pointer and an
+// interface are neither: they take what the input gives them.
+func bindsOneValue(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Map, reflect.Pointer, reflect.Interface:
+		return false
+	case reflect.Slice:
+		// A []byte is a string in the API (format: byte), not an array.
+		return isByteSlice(t)
+	case reflect.Struct:
+		// A time, a date, or a struct which parses itself.
+		return parsesFormValue(t)
+	default:
+		return true
+	}
+}
+
 func assignPathValues(dst interface{}, pathValues fieldOrValue) error {
 	//t := reflect.TypeOf(dst)
 	v := reflect.ValueOf(dst)
@@ -292,10 +423,39 @@ func assignPathValues(dst interface{}, pathValues fieldOrValue) error {
 	iv := reflect.Indirect(v)
 	it := iv.Type()
 
+	// The input has to have the shape of the destination. The cases below
+	// read pathValues.value or pathValues.fields, whichever suits the type,
+	// and would take the zero value of the other for input which has the
+	// wrong one.
+	if !pathValues.isValue() && bindsOneValue(it) {
+		return fmt.Errorf("expected a value for a destination of type %s, got subscripts", it)
+	}
+
 	switch it.Kind() {
 	case reflect.Map:
 		dstMap := reflect.MakeMap(iv.Type())
 		keyType := it.Key()
+		// A bool-keyed map (such as nullable.Nullable[T], which is
+		// map[bool]T) is treated as a nullable wrapper, as BindForm and
+		// BindStringToObject treat it: the input is that of the inner type,
+		// which is stored under map[true]. "null" is what MarshalDeepObject
+		// writes for a wrapper which holds null, and that is map[false].
+		// Subscripts for an inner type which takes none could only be keys,
+		// and are reported as those below.
+		if keyType.Kind() == reflect.Bool && (pathValues.isValue() || !bindsOneValue(it.Elem())) {
+			held := reflect.New(it.Elem())
+			if !pathValues.isNull() {
+				if err := assignPathValues(held.Interface(), pathValues); err != nil {
+					return err
+				}
+			}
+			dstMap.SetMapIndex(reflect.ValueOf(!pathValues.isNull()).Convert(keyType), held.Elem())
+			iv.Set(dstMap)
+			return nil
+		}
+		if pathValues.isValue() && !pathValues.isBlank() {
+			return fmt.Errorf("expected an object, got the value '%s'", pathValues.value)
+		}
 		for key, value := range pathValues.fields {
 			// A subscript is text, so it can be the key of a map keyed by
 			// string or by a named string type, and of no other.
@@ -313,11 +473,27 @@ func assignPathValues(dst interface{}, pathValues fieldOrValue) error {
 		iv.Set(dstMap)
 		return nil
 	case reflect.Slice:
+		if isByteSlice(it) {
+			// MarshalDeepObject writes the bytes as base64 text, and before
+			// v1.11.0 wrote "null" for a nil slice, which reads as no bytes
+			// the way it reads as no elements below.
+			text := pathValues.value
+			if pathValues.isNull() {
+				text = ""
+			}
+			decoded, err := base64Decode(text)
+			if err != nil {
+				return err
+			}
+			iv.SetBytes(decoded)
+			return nil
+		}
 		// unmarshalDeepObject indexes the values of a repeated key, but a key
 		// given only once (p[vals]=a) arrives as a plain value, which is an
-		// array of one element. "null" is what MarshalDeepObject writes for a
-		// nil slice, so like an empty value it is not an element.
-		if len(pathValues.fields) == 0 && pathValues.value != "" && pathValues.value != "null" && !isByteSlice(it) {
+		// array of one element. "null" is what MarshalDeepObject wrote for a
+		// nil slice before v1.11.0, so like an empty value it is not an
+		// element.
+		if pathValues.isValue() && !pathValues.isBlank() {
 			pathValues = fieldOrValue{
 				fields: map[string]fieldOrValue{"0": pathValues},
 			}
@@ -391,6 +567,9 @@ func assignPathValues(dst interface{}, pathValues fieldOrValue) error {
 		if tu, ok := v.Interface().(encoding.TextUnmarshaler); ok {
 			return tu.UnmarshalText([]byte(pathValues.value))
 		}
+		if pathValues.isValue() && !pathValues.isBlank() {
+			return fmt.Errorf("expected an object, got the value '%s'", pathValues.value)
+		}
 		fieldMap, err := fieldIndicesByJSONTag(iv.Interface())
 		if err != nil {
 			return fmt.Errorf("failed enumerating fields: %w", err)
@@ -416,6 +595,13 @@ func assignPathValues(dst interface{}, pathValues fieldOrValue) error {
 		dstVal := reflect.New(it.Elem())
 		dstPtr := dstVal.Interface()
 		err := assignPathValues(dstPtr, pathValues)
+		// "null" is what a nil pointer is written as, so it leaves the
+		// pointer nil, unless it is text which the destination can hold: the
+		// string "null" still binds to a *string, as it always has. A []byte
+		// reads it as no bytes, which is not holding it.
+		if pathValues.isNull() && (err != nil || !bindsOneValue(it.Elem()) || isByteSlice(it.Elem())) {
+			return nil
+		}
 		iv.Set(dstVal)
 		return err
 	case reflect.Interface:
@@ -466,6 +652,16 @@ func assignPathValues(dst interface{}, pathValues fieldOrValue) error {
 			return fmt.Errorf("value '%s' overflows destination of type: %s", pathValues.value, it.Kind())
 		}
 		iv.SetInt(val)
+		return nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		val, err := strconv.ParseUint(pathValues.value, 10, 64)
+		if err != nil {
+			return fmt.Errorf("expected a valid unsigned int, got %s", pathValues.value)
+		}
+		if iv.OverflowUint(val) {
+			return fmt.Errorf("value '%s' overflows destination of type: %s", pathValues.value, it.Kind())
+		}
+		iv.SetUint(val)
 		return nil
 	case reflect.String:
 		iv.SetString(pathValues.value)
