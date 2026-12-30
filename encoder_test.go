@@ -14,6 +14,9 @@
 package runtime
 
 import (
+	"net/url"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -119,4 +122,96 @@ func TestDeepObject_QueryEncoder(t *testing.T) {
 	// Param name, map key, and value all use %20 for their spaces; the
 	// structural '[' and ']' delimiters remain literal.
 	assert.Equal(t, "my%20filter[full%20name]=Ada%20Lovelace", marshaled)
+}
+
+// reversePathContentEncoder is a PathContentEncoder of an application's own.
+type reversePathContentEncoder struct{}
+
+func (reversePathContentEncoder) EscapePathContent(value string) string {
+	runes := []rune(value)
+	slices.Reverse(runes)
+	return string(runes)
+}
+
+func TestDefaultPathContentEncoder(t *testing.T) {
+	// The default encoder must not have been changed by any other test.
+	assert.IsType(t, RawPathContentEncoder{}, DefaultPathContentEncoder,
+		"DefaultPathContentEncoder should default to RawPathContentEncoder")
+
+	// withPathContentEncoder temporarily installs enc, restoring the previous
+	// encoder when the test finishes.
+	withPathContentEncoder := func(t *testing.T, enc PathContentEncoder) {
+		t.Helper()
+		prev := DefaultPathContentEncoder
+		DefaultPathContentEncoder = enc
+		t.Cleanup(func() { DefaultPathContentEncoder = prev })
+	}
+
+	const object = `{"id":1,"name":"a/b?c#d 100%"}`
+
+	t.Run("the default leaves the value as it is", func(t *testing.T) {
+		assert.Equal(t, object, EscapePathContent(object))
+	})
+
+	t.Run("the percent encoder escapes what means something in a URL", func(t *testing.T) {
+		withPathContentEncoder(t, PercentPathContentEncoder{})
+
+		assert.Equal(t, `%7B%22id%22:1%2C%22name%22:%22a%2Fb%3Fc%23d%20100%25%22%7D`, EscapePathContent(object))
+	})
+
+	t.Run("an encoder of the application's own is used", func(t *testing.T) {
+		withPathContentEncoder(t, reversePathContentEncoder{})
+
+		assert.Equal(t, "cba", EscapePathContent("abc"))
+	})
+}
+
+// What PercentPathContentEncoder writes is one path segment, which comes back
+// as the value once the path is percent-decoded. The same values, written as
+// they are, do not all make a URL, and those that do come back as something
+// else.
+func TestPathContentEncoderRoundTrip(t *testing.T) {
+	values := []string{
+		`plain`,
+		`a b`,
+		`a/b`,
+		`a?b`,
+		`a#b`,
+		`100%`,
+		`a%2Fb`,
+		`{"id":1,"tags":["x","y"]}`,
+		`emoji🎉`,
+	}
+
+	for _, value := range values {
+		t.Run(value, func(t *testing.T) {
+			u, err := url.Parse("https://example.com/things/" + PercentPathContentEncoder{}.EscapePathContent(value))
+			require.NoError(t, err)
+
+			assert.Empty(t, u.RawQuery, "the value must not start a query")
+			assert.Empty(t, u.Fragment, "the value must not start a fragment")
+
+			segments := strings.Split(u.EscapedPath(), "/")
+			require.Len(t, segments, 3, "the value must stay one path segment")
+			decoded, err := url.PathUnescape(segments[2])
+			require.NoError(t, err)
+			assert.Equal(t, value, decoded)
+		})
+	}
+
+	t.Run("written as they are, some of these do not arrive", func(t *testing.T) {
+		raw := RawPathContentEncoder{}
+
+		_, err := url.Parse("https://example.com/things/" + raw.EscapePathContent(`100%`))
+		assert.Error(t, err, "a lone % is not a valid escape")
+
+		u, err := url.Parse("https://example.com/things/" + raw.EscapePathContent(`a?b`))
+		require.NoError(t, err)
+		assert.Equal(t, "/things/a", u.Path)
+		assert.Equal(t, "b", u.RawQuery)
+
+		u, err = url.Parse("https://example.com/things/" + raw.EscapePathContent(`a%2Fb`))
+		require.NoError(t, err)
+		assert.Equal(t, "/things/a/b", u.Path)
+	})
 }
