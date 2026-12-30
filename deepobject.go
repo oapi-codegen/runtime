@@ -435,10 +435,25 @@ func assignPathValues(dst interface{}, pathValues fieldOrValue) error {
 	case reflect.Map:
 		dstMap := reflect.MakeMap(iv.Type())
 		keyType := it.Key()
-		// A map keyed by anything but a string, such as the map[bool]T behind
-		// a nullable field, has no subscripts to be read from. It is not read
-		// from a value either, and that is left as it is here.
-		if pathValues.isValue() && !pathValues.isBlank() && keyType.Kind() == reflect.String {
+		// A bool-keyed map (such as nullable.Nullable[T], which is
+		// map[bool]T) is treated as a nullable wrapper, as BindForm and
+		// BindStringToObject treat it: the input is that of the inner type,
+		// which is stored under map[true]. "null" is what MarshalDeepObject
+		// writes for a wrapper which holds null, and that is map[false].
+		// Subscripts for an inner type which takes none could only be keys,
+		// and are reported as those below.
+		if keyType.Kind() == reflect.Bool && (pathValues.isValue() || !bindsOneValue(it.Elem())) {
+			held := reflect.New(it.Elem())
+			if !pathValues.isNull() {
+				if err := assignPathValues(held.Interface(), pathValues); err != nil {
+					return err
+				}
+			}
+			dstMap.SetMapIndex(reflect.ValueOf(!pathValues.isNull()).Convert(keyType), held.Elem())
+			iv.Set(dstMap)
+			return nil
+		}
+		if pathValues.isValue() && !pathValues.isBlank() {
 			return fmt.Errorf("expected an object, got the value '%s'", pathValues.value)
 		}
 		for key, value := range pathValues.fields {

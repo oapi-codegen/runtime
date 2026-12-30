@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/oapi-codegen/nullable"
 	"github.com/oapi-codegen/runtime/types"
 )
 
@@ -1421,7 +1422,7 @@ func TestDeepObject_ShapeMismatch(t *testing.T) {
 		Day    types.Date        `json:"day"`
 		ID     uuid.UUID         `json:"id"`
 		Binder MockBinder        `json:"binder"`
-		ByBool map[bool]string   `json:"byBool"`
+		ByInt  map[int]string    `json:"byInt"`
 	}
 
 	for query, wantErr := range map[string]string{
@@ -1431,6 +1432,7 @@ func TestDeepObject_ShapeMismatch(t *testing.T) {
 		"p[items]=foo":              "expected an object, got the value 'foo'",
 		"p[items]=foo&p[items]=bar": "expected an object, got the value 'foo'",
 		"p[tags]=foo":               "expected an object, got the value 'foo'",
+		"p[byInt]=foo":              "expected an object, got the value 'foo'",
 		"p[name][x]=foo":            "expected a value for a destination of type string, got subscripts",
 		"p[name][0]=foo":            "expected a value for a destination of type string, got subscripts",
 		"p[name]=foo&p[name]=bar":   "expected a value for a destination of type string, got subscripts",
@@ -1479,18 +1481,6 @@ func TestDeepObject_ShapeMismatch(t *testing.T) {
 		assert.Equal(t, []Inner{{}, {A: "x"}}, dst.Items)
 	})
 
-	// The map[bool]T behind a nullable field is not read from subscripts,
-	// which TestDeepObject_MapKeyTypes covers, and has never been read from a
-	// value. That is not changed here: the value is still not bound.
-	t.Run("a value for a map keyed by bool is left as it was", func(t *testing.T) {
-		params, err := url.ParseQuery("p[byBool]=foo")
-		require.NoError(t, err)
-
-		var dst Outer
-		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
-		assert.Empty(t, dst.ByBool)
-	})
-
 	t.Run("matching shapes still bind", func(t *testing.T) {
 		params, err := url.ParseQuery("p[sub][a]=x&p[psub][a]=y&p[items][0][a]=z&p[tags][k]=v&p[name]=n&p[pname]=m&p[count]=1")
 		require.NoError(t, err)
@@ -1507,5 +1497,122 @@ func TestDeepObject_ShapeMismatch(t *testing.T) {
 			PName: &pname,
 			Count: 1,
 		}, dst)
+	})
+}
+
+// A nullable.Nullable[T] is a map[bool]T. It is read as the T it wraps, from
+// a value or from subscripts, and "null" is the null which it exists to hold.
+func TestDeepObject_Nullable(t *testing.T) {
+	type Inner struct {
+		A string `json:"a"`
+	}
+	type Filter struct {
+		Op    string                        `json:"op"`
+		Count nullable.Nullable[int]        `json:"count,omitempty"`
+		Name  nullable.Nullable[string]     `json:"name,omitempty"`
+		Tags  nullable.Nullable[[]string]   `json:"tags,omitempty"`
+		Sub   nullable.Nullable[Inner]      `json:"sub,omitempty"`
+		Day   nullable.Nullable[types.Date] `json:"day,omitempty"`
+	}
+
+	roundTrip := func(t *testing.T, src Filter, wantWire string) Filter {
+		t.Helper()
+		wire, err := MarshalDeepObject(src, "p")
+		require.NoError(t, err)
+		assert.Equal(t, wantWire, wire)
+
+		params, err := url.ParseQuery(wire)
+		require.NoError(t, err)
+
+		var dst Filter
+		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
+		assert.Equal(t, src, dst)
+
+		var bound Filter
+		require.NoError(t, BindQueryParameterWithOptions("deepObject", true, true, "p", params, &bound, BindQueryParameterOptions{}))
+		assert.Equal(t, src, bound)
+		return dst
+	}
+
+	t.Run("values", func(t *testing.T) {
+		roundTrip(t, Filter{
+			Op:    "eq",
+			Count: nullable.NewNullableWithValue(3),
+			Name:  nullable.NewNullableWithValue("x"),
+			Tags:  nullable.NewNullableWithValue([]string{"a", "b"}),
+			Sub:   nullable.NewNullableWithValue(Inner{A: "y"}),
+			Day:   nullable.NewNullableWithValue(types.Date{Time: time.Date(2024, 1, 15, 0, 0, 0, 0, time.UTC)}),
+		}, "p[count]=3&p[day]=2024-01-15&p[name]=x&p[op]=eq&p[sub][a]=y&p[tags][0]=a&p[tags][1]=b")
+	})
+
+	t.Run("null", func(t *testing.T) {
+		dst := roundTrip(t, Filter{
+			Op:    "eq",
+			Count: nullable.NewNullNullable[int](),
+			Name:  nullable.NewNullNullable[string](),
+			Tags:  nullable.NewNullNullable[[]string](),
+			Sub:   nullable.NewNullNullable[Inner](),
+			Day:   nullable.NewNullNullable[types.Date](),
+		}, "p[count]=null&p[day]=null&p[name]=null&p[op]=eq&p[sub]=null&p[tags]=null")
+		assert.True(t, dst.Count.IsNull())
+		// Unlike a *string, which reads "null" as text. The README
+		// describes this.
+		assert.True(t, dst.Name.IsNull())
+	})
+
+	t.Run("unspecified", func(t *testing.T) {
+		dst := roundTrip(t, Filter{Op: "eq"}, "p[op]=eq")
+		assert.False(t, dst.Count.IsSpecified())
+		assert.False(t, dst.Sub.IsSpecified())
+	})
+
+	t.Run("array given by a repeated key or by one value", func(t *testing.T) {
+		for query, want := range map[string][]string{
+			"p[tags]=a&p[tags]=b": {"a", "b"},
+			"p[tags]=a":           {"a"},
+			"p[tags]=":            {},
+		} {
+			params, err := url.ParseQuery(query)
+			require.NoError(t, err)
+
+			var dst Filter
+			require.NoError(t, UnmarshalDeepObject(&dst, "p", params), query)
+			assert.Equal(t, nullable.NewNullableWithValue(want), dst.Tags, query)
+		}
+	})
+
+	for query, wantErr := range map[string]string{
+		"p[count]=abc":    "expected a valid int",
+		"p[count]=":       "expected a valid int",
+		"p[day]=x":        "cannot parse",
+		"p[sub]=foo":      "expected an object, got the value 'foo'",
+		"p[sub][zzz]=1":   "field [zzz] is not present in destination object",
+		"p[tags][x]=a":    "consecutive indices",
+		"p[count][x]=1":   "unhandled map key type",
+		"p[name][true]=a": "unhandled map key type",
+	} {
+		t.Run(query, func(t *testing.T) {
+			params, err := url.ParseQuery(query)
+			require.NoError(t, err)
+
+			var dst Filter
+			err = UnmarshalDeepObject(&dst, "p", params)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), wantErr)
+		})
+	}
+
+	t.Run("as the whole parameter", func(t *testing.T) {
+		src := nullable.NewNullableWithValue(Inner{A: "y"})
+		wire, err := MarshalDeepObject(src, "p")
+		require.NoError(t, err)
+		assert.Equal(t, "p[a]=y", wire)
+
+		params, err := url.ParseQuery(wire)
+		require.NoError(t, err)
+
+		var dst nullable.Nullable[Inner]
+		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
+		assert.Equal(t, src, dst)
 	})
 }

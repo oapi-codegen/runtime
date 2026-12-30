@@ -295,6 +295,13 @@ percent-encodes those.
   v1.11.0 which sends a nil `*string` in a field without `omitempty` is
   therefore read as the string `null`. The same goes for any type whose own
   `Bind` or `UnmarshalText` accepts the text.
+- **A nullable property is read as what it wraps, and `null` is its null.**
+  A `nullable.Nullable[T]` binds from the input a `T` binds from, a value
+  or subscripts. `MarshalDeepObject` writes `p[name]=null` for one which
+  holds null, and `UnmarshalDeepObject` reads that back as null, for a
+  `Nullable[string]` too: the text `null` cannot be sent to a nullable
+  string property. One which is not specified writes nothing, and stays
+  unspecified.
 - **A `[]byte` property is base64 text.** It is a `type: string, format:
   byte` property, not an array: `p[data]=YWJj` binds the bytes `abc`, and
   text which is not base64 is an error. `null`, which versions before
