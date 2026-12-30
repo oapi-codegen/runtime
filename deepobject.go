@@ -273,9 +273,10 @@ func fieldIndicesByJSONTag(i interface{}) (map[string]int, error) {
 	fieldMap := make(map[string]int)
 	for i := 0; i < n; i++ {
 		field := t.Field(i)
-		// An unexported field cannot be set, so it is not a field of the
-		// object as far as the input is concerned.
-		if !field.IsExported() {
+		// An unexported field cannot be set, and a field tagged `json:"-"`
+		// is left out of the object, so neither is a field of the object as
+		// far as the input is concerned.
+		if !field.IsExported() || field.Tag.Get("json") == "-" {
 			continue
 		}
 		fieldName := getFieldName(field)

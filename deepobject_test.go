@@ -515,6 +515,92 @@ func TestDeepObject_UnexportedField(t *testing.T) {
 	})
 }
 
+// A field tagged `json:"-"` is not part of the object, so a subscript cannot
+// name it (issue #230). MarshalDeepObject already leaves such a field out.
+func TestDeepObject_IgnoredField(t *testing.T) {
+	type Inner struct {
+		Kind     string `json:"kind"`
+		Internal string `json:"-"`
+	}
+	type Obj struct {
+		Name     string            `json:"name"`
+		Internal string            `json:"-"`
+		Extra    map[string]string `json:"-"`
+		Inner    *Inner            `json:"inner,omitempty"`
+	}
+
+	for _, query := range []string{
+		"p[name]=x&p[-]=y",
+		"p[name]=x&p[-][a]=y",
+		"p[name]=x&p[Internal]=y",
+		"p[name]=x&p[Extra][a]=y",
+	} {
+		t.Run(query, func(t *testing.T) {
+			params, err := url.ParseQuery(query)
+			require.NoError(t, err)
+
+			var dst Obj
+			err = UnmarshalDeepObject(&dst, "p", params)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "is not present in destination object")
+			assert.Empty(t, dst.Internal)
+			assert.Empty(t, dst.Extra)
+
+			var bound Obj
+			err = BindQueryParameterWithOptions("deepObject", true, true, "p", params, &bound, BindQueryParameterOptions{})
+			require.Error(t, err)
+			assert.Empty(t, bound.Internal)
+			assert.Empty(t, bound.Extra)
+		})
+	}
+
+	t.Run("nested", func(t *testing.T) {
+		params, err := url.ParseQuery("p[inner][kind]=a&p[inner][-]=y")
+		require.NoError(t, err)
+
+		var dst Obj
+		err = UnmarshalDeepObject(&dst, "p", params)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "field [-] is not present in destination object")
+	})
+
+	t.Run("round trip leaves the field unset", func(t *testing.T) {
+		src := Obj{
+			Name:     "x",
+			Internal: "secret",
+			Extra:    map[string]string{"a": "b"},
+			Inner:    &Inner{Kind: "a", Internal: "secret"},
+		}
+		marshaled, err := MarshalDeepObject(src, "p")
+		require.NoError(t, err)
+		params, err := url.ParseQuery(marshaled)
+		require.NoError(t, err)
+
+		var dst Obj
+		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
+		assert.Equal(t, Obj{Name: "x", Inner: &Inner{Kind: "a"}}, dst)
+	})
+
+	// encoding/json names a field tagged `json:"-,"` "-", so it is a
+	// property of the object and binds as before.
+	t.Run("a field named - still binds", func(t *testing.T) {
+		type Dash struct {
+			Name string `json:"name"`
+			Dash string `json:"-,"` //nolint:staticcheck // SA5008: "-," deliberately names the member "-"
+		}
+		src := Dash{Name: "x", Dash: "y"}
+		marshaled, err := MarshalDeepObject(src, "p")
+		require.NoError(t, err)
+		assert.Equal(t, "p[-]=y&p[name]=x", marshaled)
+		params, err := url.ParseQuery(marshaled)
+		require.NoError(t, err)
+
+		var dst Dash
+		require.NoError(t, UnmarshalDeepObject(&dst, "p", params))
+		assert.Equal(t, src, dst)
+	})
+}
+
 // assertDeepObjectWireSafe asserts the marshaled deepObject output is safe to
 // use on the wire and round-trips correctly. Three invariants:
 //
