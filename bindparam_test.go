@@ -2634,6 +2634,237 @@ func TestBindExplodedLabelDots(t *testing.T) {
 	})
 }
 
+// propertyNamesWithURLCharacters are names of object properties, or keys of a
+// map, which hold a character that means something in a URL, or that escaping
+// has to change.
+var propertyNamesWithURLCharacters = []string{
+	"a b", "a&b", "a+b", "a%b", "a%20b", "a/b", "a?b", "a#b", "a:b", "a[b]", "$filter", `a"b`, "é",
+}
+
+// A property name of a styled object is escaped like the value beside it, so
+// it comes back as it was sent, and can't add a parameter or end the query
+// string early. Each case serializes a query parameter, parses the query
+// string as a server does, and reads the names back.
+func TestRoundTripQueryPropertyNames(t *testing.T) {
+	// A '=' or a ';' in a name is escaped too. A ',' is left to
+	// TestPropertyNameHoldingSeparator: it separates the parts of an object
+	// which isn't exploded.
+	names := append([]string{"a=b", "a;b"}, propertyNamesWithURLCharacters...)
+
+	style := func(t *testing.T, explode bool, value any) string {
+		t.Helper()
+		styled, err := StyleParamWithLocation("form", explode, "p", ParamLocationQuery, value)
+		require.NoError(t, err)
+		u, err := url.Parse("https://example.com/things?" + styled)
+		require.NoError(t, err)
+		require.Empty(t, u.Fragment, "the name ended the query string in %q", styled)
+		return u.RawQuery
+	}
+
+	for _, name := range names {
+		want := map[string]string{name: "v", "plain": "w"}
+
+		// An exploded object writes each property as a parameter of its own,
+		// so the names are the names of the query parameters.
+		t.Run("exploded map/"+name, func(t *testing.T) {
+			query, err := url.ParseQuery(style(t, true, want))
+			require.NoError(t, err)
+			assert.Equal(t, url.Values{name: {"v"}, "plain": {"w"}}, query)
+		})
+
+		t.Run("map/"+name, func(t *testing.T) {
+			query, err := url.ParseQuery(style(t, false, want))
+			require.NoError(t, err)
+			got := map[string]string{}
+			require.NoError(t, BindQueryParameter("form", false, true, "p", query, &got))
+			assert.Equal(t, want, got)
+		})
+	}
+
+	// The names of a struct's fields are escaped the same way. A ',' can't be
+	// part of a name in a json tag.
+	type Object struct {
+		Filter string `json:"$filter"`
+		Spaced string `json:"a b&c=d"`
+		Plain  string `json:"plain"`
+	}
+	want := Object{Filter: "f", Spaced: "s", Plain: "w"}
+
+	t.Run("exploded struct", func(t *testing.T) {
+		rawQuery := style(t, true, want)
+		assert.Equal(t, "%24filter=f&a%20b%26c%3Dd=s&plain=w", rawQuery)
+
+		query, err := url.ParseQuery(rawQuery)
+		require.NoError(t, err)
+		var got Object
+		require.NoError(t, BindQueryParameter("form", true, true, "p", query, &got))
+		assert.Equal(t, want, got)
+
+		got = Object{}
+		require.NoError(t, BindRawQueryParameter("form", true, true, "p", rawQuery, &got))
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("struct", func(t *testing.T) {
+		rawQuery := style(t, false, want)
+		assert.Equal(t, "p=%24filter,f,a%20b%26c%3Dd,s,plain,w", rawQuery)
+
+		query, err := url.ParseQuery(rawQuery)
+		require.NoError(t, err)
+		var got Object
+		require.NoError(t, BindQueryParameter("form", false, true, "p", query, &got))
+		assert.Equal(t, want, got)
+
+		got = Object{}
+		require.NoError(t, BindRawQueryParameter("form", false, true, "p", rawQuery, &got))
+		assert.Equal(t, want, got)
+	})
+}
+
+// routedPathParameter serializes value as a path parameter, and returns it as
+// each kind of router hands it to a generated server: the raw segment, or the
+// unescaped one. The parameter has to arrive as the one segment it was sent
+// as, with nothing taken for a query string or a fragment.
+func routedPathParameter(t *testing.T, style string, explode bool, value any) (raw, unescaped string) {
+	t.Helper()
+	styled, err := StyleParamWithLocation(style, explode, "p", ParamLocationPath, value)
+	require.NoError(t, err)
+	u, err := url.Parse("https://example.com/things/" + styled)
+	require.NoError(t, err)
+	require.Empty(t, u.RawQuery, "the name started a query string in %q", styled)
+	require.Empty(t, u.Fragment, "the name started a fragment in %q", styled)
+	raw = strings.TrimPrefix(u.EscapedPath(), "/things/")
+	require.Equal(t, styled, raw)
+	require.NotContains(t, raw, "/", "the name started another segment in %q", styled)
+	return raw, strings.TrimPrefix(u.Path, "/things/")
+}
+
+// bindRoutedPathParameter binds a path parameter into dest, as a generated
+// server does for a router which hands over the segment unescaped, or not.
+func bindRoutedPathParameter(style string, explode bool, value string, dest any, unescaped bool) error {
+	return BindStyledParameterWithOptions(style, "p", value, dest, BindStyledParameterOptions{
+		ParamLocation:    ParamLocationPath,
+		Explode:          explode,
+		Required:         true,
+		ValueIsUnescaped: unescaped,
+	})
+}
+
+// The same for a path parameter, in every style: a property name comes back
+// as it was sent, and can't add a path segment, or start the query string or
+// the fragment.
+func TestRoundTripPathPropertyNames(t *testing.T) {
+	for _, style := range []string{"simple", "label", "matrix"} {
+		for _, explode := range []bool{false, true} {
+			for _, name := range propertyNamesWithURLCharacters {
+				t.Run(fmt.Sprintf("%s/%v/%s", style, explode, name), func(t *testing.T) {
+					want := map[string]string{name: "v", "plain": "w"}
+					raw, unescaped := routedPathParameter(t, style, explode, want)
+
+					got := map[string]string{}
+					require.NoError(t, bindRoutedPathParameter(style, explode, raw, &got, false))
+					assert.Equal(t, want, got)
+
+					got = map[string]string{}
+					require.NoError(t, bindRoutedPathParameter(style, explode, unescaped, &got, true))
+					assert.Equal(t, want, got)
+				})
+			}
+		}
+	}
+}
+
+// A property name which holds the character that its own style separates
+// parts with can't always be told from two parts, however it is escaped: the
+// name is unescaped before the parameter is split, by the router or here. This
+// pins which names are refused, and which arrive. See "Separators in property
+// names" in README.md.
+func TestPropertyNameHoldingSeparator(t *testing.T) {
+	tests := []struct {
+		style   string
+		explode bool
+		name    string
+		// Whether the name binds when the router hands over the raw segment,
+		// and when it hands over the unescaped one.
+		raw, unescaped bool
+	}{
+		// A ',' separates the names and values of an object which isn't
+		// exploded, and the properties of an exploded simple one.
+		{"simple", false, "a,b", false, false},
+		{"label", false, "a,b", false, false},
+		{"matrix", false, "a,b", false, false},
+		{"simple", true, "a,b", false, false},
+		{"label", true, "a,b", true, true},
+		{"matrix", true, "a,b", true, true},
+
+		// A '=' separates a name from its value in an exploded object. Path
+		// escaping leaves it as it is.
+		{"simple", true, "a=b", false, false},
+		{"label", true, "a=b", false, false},
+		{"matrix", true, "a=b", false, false},
+		{"simple", false, "a=b", true, true},
+		{"label", false, "a=b", true, true},
+		{"matrix", false, "a=b", true, true},
+
+		// A ';' separates the properties of an exploded matrix.
+		{"matrix", true, "a;b", false, false},
+		{"matrix", false, "a;b", true, true},
+		{"simple", true, "a;b", true, true},
+		{"label", true, "a;b", true, true},
+
+		// A '.' separates the properties of an exploded label, which is split
+		// before it is unescaped, so the raw segment still tells %2E apart.
+		{"label", true, "a.b", true, false},
+		{"label", false, "a.b", true, true},
+		{"simple", true, "a.b", true, true},
+		{"matrix", true, "a.b", true, true},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%s/%v/%s", tt.style, tt.explode, tt.name), func(t *testing.T) {
+			want := map[string]string{tt.name: "v"}
+			raw, unescaped := routedPathParameter(t, tt.style, tt.explode, want)
+
+			for _, router := range []struct {
+				value     string
+				unescaped bool
+				binds     bool
+			}{{raw, false, tt.raw}, {unescaped, true, tt.unescaped}} {
+				got := map[string]string{}
+				err := bindRoutedPathParameter(tt.style, tt.explode, router.value, &got, router.unescaped)
+				if !router.binds {
+					assert.Error(t, err, "unescaped=%v", router.unescaped)
+					continue
+				}
+				require.NoError(t, err, "unescaped=%v", router.unescaped)
+				assert.Equal(t, want, got, "unescaped=%v", router.unescaped)
+			}
+		})
+	}
+
+	// The parts of an object stop pairing up as names and values, which is
+	// how such a name is refused. Two of them pair up again, as other
+	// properties.
+	t.Run("simple/false/two names", func(t *testing.T) {
+		raw, _ := routedPathParameter(t, "simple", false, map[string]string{"a,b": "v", "c,d": "w"})
+		assert.Equal(t, "a%2Cb,v,c%2Cd,w", raw)
+		got := map[string]string{}
+		require.NoError(t, bindRoutedPathParameter("simple", false, raw, &got, false))
+		assert.Equal(t, map[string]string{"a": "b", "v": "c", "d": "w"}, got)
+	})
+
+	// A query string is parsed before the parameter is split, so a ',' in a
+	// name of a form object which isn't exploded is refused too.
+	t.Run("form/false/a,b", func(t *testing.T) {
+		styled, err := StyleParamWithLocation("form", false, "p", ParamLocationQuery, map[string]string{"a,b": "v"})
+		require.NoError(t, err)
+		assert.Equal(t, "p=a%2Cb,v", styled)
+		query, err := url.ParseQuery(styled)
+		require.NoError(t, err)
+		got := map[string]string{}
+		assert.Error(t, BindQueryParameter("form", false, true, "p", query, &got))
+	})
+}
+
 func TestBindRawQueryParameterUnexplodedScalarStruct(t *testing.T) {
 	want := time.Date(2020, 1, 2, 0, 0, 0, 0, time.UTC)
 

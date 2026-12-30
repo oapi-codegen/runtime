@@ -344,6 +344,10 @@ func structFieldDict(paramName string, value interface{}, repeatArrays bool) (ma
 
 	for i := 0; i < t.NumField(); i++ {
 		fieldT := t.Field(i)
+		// Skip unexported fields and those tagged `json:"-"`.
+		if !fieldT.IsExported() || fieldT.Tag.Get("json") == "-" {
+			continue
+		}
 		// Find the json annotation on the field, and use the json specified
 		// name if available, otherwise, just the field name.
 		tag := fieldT.Tag.Get("json")
@@ -409,17 +413,20 @@ func processFieldDict(style string, explode bool, paramName string, paramLocatio
 	if style != "deepObject" {
 		if explode {
 			for _, k := range sortedKeys(fieldDict) {
+				// Property names may be user-controlled map keys.
+				name := escapeParameterName(k, paramLocation)
+				name = escapeExplodedLabelValue(name, style, explode, paramLocation)
 				for _, str := range fieldDict[k] {
 					v := escapeParameterString(str, paramLocation, allowReserved)
 					v = escapeExplodedLabelValue(v, style, explode, paramLocation)
-					parts = append(parts, k+"="+v)
+					parts = append(parts, name+"="+v)
 				}
 			}
 		} else {
 			for _, k := range sortedKeys(fieldDict) {
 				// Only an exploded property can hold several values.
 				v := escapeParameterString(fieldDict[k][0], paramLocation, allowReserved)
-				parts = append(parts, k)
+				parts = append(parts, escapeParameterName(k, paramLocation))
 				parts = append(parts, v)
 			}
 		}

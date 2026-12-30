@@ -1111,6 +1111,9 @@ func bindParamsToExplodedObject(paramName string, values url.Values, dest interf
 		// Find the json annotation on the field, and use the json specified
 		// name if available, otherwise, just the field name.
 		tag := fieldT.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
 		fieldName := fieldT.Name
 		if tag != "" {
 			tagParts := strings.Split(tag, ",")
