@@ -165,7 +165,7 @@ correct, media-type-defined behavior.
   member is kept. Only arrays in a header are trimmed: an object, a single
   value, and an array in any other location bind as they are.
 
-  Before v1.12.0 the whitespace stayed in the member, so `a, b` bound as `a`
+  Before v1.11.1 the whitespace stayed in the member, so `a, b` bound as `a`
   and ` b`, and `1, 2` failed to bind as integers.
 - **Cookie values are passed through raw.** Per RFC 6265 §4.1.1, cookie
   values may not contain `CTL`, whitespace, `"`, `,`, `;`, `\`, or any byte
