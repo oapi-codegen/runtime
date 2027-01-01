@@ -2906,3 +2906,84 @@ func TestBindStyledParameterTextUnmarshalerPrefix(t *testing.T) {
 		}
 	}
 }
+
+// The members of a list in a header may be surrounded by optional whitespace
+// (RFC 9110, section 5.6.1), and a proxy, or the recipient, that folds several
+// header lines into one joins them with ", ". The whitespace is not part of a
+// member. See https://github.com/oapi-codegen/oapi-codegen/issues/994
+func TestBindStyledParameterHeaderArrayWhitespace(t *testing.T) {
+	header := func(explode bool) BindStyledParameterOptions {
+		return BindStyledParameterOptions{ParamLocation: ParamLocationHeader, Explode: explode, Required: true, Type: "array"}
+	}
+
+	t.Run("whitespace around the members is dropped", func(t *testing.T) {
+		for _, explode := range []bool{false, true} {
+			var ints []int
+			require.NoError(t, BindStyledParameterWithOptions("simple", "X-Ids", "1, 2 ,\t3", &ints, header(explode)))
+			assert.Equal(t, []int{1, 2, 3}, ints)
+
+			var strs []string
+			require.NoError(t, BindStyledParameterWithOptions("simple", "X-Tags", "a, b ,\tc", &strs, header(explode)))
+			assert.Equal(t, []string{"a", "b", "c"}, strs)
+		}
+	})
+
+	t.Run("whitespace inside a member is kept", func(t *testing.T) {
+		var strs []string
+		require.NoError(t, BindStyledParameterWithOptions("simple", "X-Tags", "a b, c\td", &strs, header(false)))
+		assert.Equal(t, []string{"a b", "c\td"}, strs)
+	})
+
+	t.Run("an empty member stays a member", func(t *testing.T) {
+		var strs []string
+		require.NoError(t, BindStyledParameterWithOptions("simple", "X-Tags", "a, ,b", &strs, header(false)))
+		assert.Equal(t, []string{"a", "", "b"}, strs)
+	})
+
+	t.Run("named slice and element types", func(t *testing.T) {
+		type id int
+		type idList []id
+		var ids idList
+		require.NoError(t, BindStyledParameterWithOptions("simple", "X-Ids", "1, 2", &ids, header(false)))
+		assert.Equal(t, idList{1, 2}, ids)
+	})
+
+	t.Run("through the deprecated entry point", func(t *testing.T) {
+		var ints []int
+		require.NoError(t, BindStyledParameterWithLocation("simple", false, "X-Ids", ParamLocationHeader, "1, 2", &ints))
+		assert.Equal(t, []int{1, 2}, ints)
+	})
+
+	t.Run("what the client writes binds back", func(t *testing.T) {
+		want := []string{"a b", "c"}
+		styled, err := StyleParamWithOptions("simple", false, "X-Tags", want, StyleParamOptions{ParamLocation: ParamLocationHeader, Type: "array"})
+		require.NoError(t, err)
+		var got []string
+		require.NoError(t, BindStyledParameterWithOptions("simple", "X-Tags", styled, &got, header(false)))
+		assert.Equal(t, want, got)
+	})
+
+	// Whitespace is only optional in a header. Everywhere else it is part of
+	// the value, as it always has been.
+	t.Run("other locations keep the whitespace", func(t *testing.T) {
+		for _, location := range []ParamLocation{ParamLocationUndefined, ParamLocationPath, ParamLocationQuery, ParamLocationCookie} {
+			var strs []string
+			require.NoError(t, BindStyledParameterWithOptions("simple", "tags", "a, b", &strs, BindStyledParameterOptions{
+				ParamLocation: location, Required: true, ValueIsUnescaped: true,
+			}))
+			assert.Equal(t, []string{"a", " b"}, strs, "location %v", location)
+		}
+	})
+
+	// Only the members of an array are trimmed. The other destinations bind
+	// a header as before.
+	t.Run("other destinations are unchanged", func(t *testing.T) {
+		var s string
+		require.NoError(t, BindStyledParameterWithOptions("simple", "X-Name", "a, b", &s, BindStyledParameterOptions{ParamLocation: ParamLocationHeader, Required: true}))
+		assert.Equal(t, "a, b", s)
+
+		var m map[string]string
+		require.NoError(t, BindStyledParameterWithOptions("simple", "X-Obj", "k, v", &m, BindStyledParameterOptions{ParamLocation: ParamLocationHeader, Required: true}))
+		assert.Equal(t, map[string]string{"k": " v"}, m)
+	})
+}

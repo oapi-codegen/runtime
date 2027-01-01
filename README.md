@@ -156,6 +156,17 @@ correct, media-type-defined behavior.
   `Content-Disposition` `filename*=`). If your spec puts non-ASCII or
   control characters into a header parameter, the wire format is
   RFC-noncompliant and proxies may strip or reject the request.
+- **Whitespace around the members of a header array is dropped.** A list in
+  a header may have spaces and tabs around its commas (RFC 9110 §5.6.1), and
+  several lines of one header are folded into one by joining them with `, `.
+  That whitespace separates the members and is not part of them, so a header
+  parameter which is an array binds `a, b` as `a` and `b`. A string member
+  therefore can't begin or end with a space or a tab; whitespace inside a
+  member is kept. Only arrays in a header are trimmed: an object, a single
+  value, and an array in any other location bind as they are.
+
+  Before v1.12.0 the whitespace stayed in the member, so `a, b` bound as `a`
+  and ` b`, and `1, 2` failed to bind as integers.
 - **Cookie values are passed through raw.** Per RFC 6265 §4.1.1, cookie
   values may not contain `CTL`, whitespace, `"`, `,`, `;`, `\`, or any byte
   ≥ `0x80`. Most cookie libraries URL-encode by convention, but this
