@@ -202,6 +202,9 @@ func BindStyledParameterWithOptions(style string, paramName string, value string
 		if err != nil {
 			return fmt.Errorf("error splitting input '%s' into parts: %w", value, err)
 		}
+		if opts.ParamLocation == ParamLocationHeader {
+			trimHeaderListWhitespace(parts)
+		}
 
 		return bindSplitPartsToDestinationArray(parts, dest)
 	}
@@ -389,6 +392,17 @@ func joinExplodedLabelProperties(parts []string) []string {
 
 // Given a set of values as a slice, create a slice to hold them all, and
 // assign to each one by one.
+// trimHeaderListWhitespace removes the optional whitespace around each member
+// of a list that came from a header. A sender may put spaces and tabs around
+// the commas of such a list (RFC 9110, section 5.6.1), and whatever folds
+// several lines of a header into one joins them with ", ". That whitespace
+// separates the members and is no part of them, so "a, b" holds "a" and "b".
+func trimHeaderListWhitespace(parts []string) {
+	for i := range parts {
+		parts[i] = strings.Trim(parts[i], " \t")
+	}
+}
+
 func bindSplitPartsToDestinationArray(parts []string, dest interface{}) error {
 	// Everything comes in by pointer, dereference it
 	v := reflect.Indirect(reflect.ValueOf(dest))
